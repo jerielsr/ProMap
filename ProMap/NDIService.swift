@@ -21,9 +21,16 @@ enum NDIReceiveBandwidth: String, CaseIterable, Identifiable {
 enum NDIFallbackMode: String, CaseIterable, Identifiable {
     case holdLastFrame
     case black
+    case fallbackMedia
 
     var id: String { rawValue }
-    var title: String { self == .holdLastFrame ? "Hold last frame" : "Show black" }
+    var title: String {
+        switch self {
+        case .holdLastFrame: "Hold last frame"
+        case .black: "Show black"
+        case .fallbackMedia: "Fallback image or video"
+        }
+    }
 }
 
 struct NDIStreamFormat: Equatable {
@@ -113,6 +120,15 @@ private final class NDIAudioOutput {
     }
 
     func enqueue(_ frame: ProMapNDIAudioFrame) {
+        stateLock.lock()
+        guard !isMuted else {
+            mostRecentMeterLevel = 0
+            meterUpdatedAt = CACurrentMediaTime()
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
+
         guard frame.isFloatPlanar,
               frame.sampleRate >= 8_000, frame.sampleRate <= 192_000,
               frame.channelCount > 0, frame.channelCount <= 32,
@@ -682,15 +698,25 @@ final class NDIOutputService: ObservableObject {
 }
 
 final class NDIReceiver {
+    private static let minimumPixelBufferCount = 3
+    private static let maximumPixelBufferCount = 6
+
     private let receiveQueue: DispatchQueue
     private let frameLock = NSLock()
     private let statusLock = NSLock()
     private var receiver: UnsafeMutableRawPointer?
+    // NDI frames are copied into reusable IOSurface-backed buffers before the
+    // SDK frame is released. A small pool avoids allocating a full HD buffer
+    // for every received frame while allowing buffers still used by Metal to
+    // remain alive until their command buffers complete.
+    private var pixelBufferPool: CVPixelBufferPool?
+    private var pixelBufferPoolSize: (width: Int, height: Int)?
     private var latestFrame: CapturedVideoFrame?
     private var sequence: UInt64 = 0
     private var running = true
     private var connected = false
     private var lastVideoFrameAt = Date.distantPast
+    private var lastVideoFrameCopyTime: CFTimeInterval = 0
     private let holdsLastFrame: Bool
     private let audioOutput: NDIAudioOutput
     var statusHandler: ((Bool) -> Void)?
@@ -765,7 +791,12 @@ final class NDIReceiver {
             let result = ProMapNDIReceiverCapture(receiver, &videoFrame, &audioFrame, &frameHandle, 100)
             if let frameHandle {
                 defer { ProMapNDIReceiverFreeFrame(receiver, frameHandle) }
-                if result == 1, let pixelBuffer = makePixelBuffer(from: videoFrame) {
+                if result == 1 {
+                    lastVideoFrameAt = Date()
+                    setConnected(true)
+                    let now = CACurrentMediaTime()
+                    guard shouldCopyVideoFrame(at: now),
+                          let pixelBuffer = makePixelBuffer(from: videoFrame) else { continue }
                     frameLock.lock()
                     sequence &+= 1
                     let denominator = Double(videoFrame.frameRateDenominator)
@@ -775,11 +806,10 @@ final class NDIReceiver {
                     latestFrame = CapturedVideoFrame(
                         pixelBuffer: pixelBuffer,
                         sequence: sequence,
-                        framesPerSecond: frameRate
+                        framesPerSecond: frameRate,
+                        hasAlpha: videoFrame.hasAlpha
                     )
                     frameLock.unlock()
-                    lastVideoFrameAt = Date()
-                    setConnected(true)
                 } else if result == 2 {
                     audioOutput.enqueue(audioFrame)
                 }
@@ -791,6 +821,15 @@ final class NDIReceiver {
         }
         ProMapNDIReceiverDestroy(receiver)
         self.receiver = nil
+    }
+
+    private func shouldCopyVideoFrame(at time: CFTimeInterval) -> Bool {
+        let storedRate = UserDefaults.standard.object(forKey: "outputFrameRate") as? Int ?? 30
+        let targetRate = [24, 25, 30, 50, 60].contains(storedRate) ? storedRate : 30
+        let minimumInterval = 0.9 / Double(targetRate)
+        guard time - lastVideoFrameCopyTime >= minimumInterval else { return false }
+        lastVideoFrameCopyTime = time
+        return true
     }
 
     private var shouldRun: Bool {
@@ -820,18 +859,37 @@ final class NDIReceiver {
               width <= 33_177_600 / height,
               Int64(frame.stride) >= Int64(width) * 4,
               let sourceData = frame.data else { return nil }
-        let attributes: [CFString: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferMetalCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:]
+        if pixelBufferPool == nil || pixelBufferPoolSize?.width != width || pixelBufferPoolSize?.height != height {
+            let pixelBufferAttributes: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey: width,
+                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferMetalCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:]
+            ]
+            let poolAttributes: [CFString: Any] = [
+                kCVPixelBufferPoolMinimumBufferCountKey: Self.minimumPixelBufferCount
+            ]
+            var createdPool: CVPixelBufferPool?
+            guard CVPixelBufferPoolCreate(
+                kCFAllocatorDefault,
+                poolAttributes as CFDictionary,
+                pixelBufferAttributes as CFDictionary,
+                &createdPool
+            ) == kCVReturnSuccess, let createdPool else { return nil }
+            pixelBufferPool = createdPool
+            pixelBufferPoolSize = (width, height)
+        }
+        guard let pixelBufferPool else { return nil }
+        let allocationAttributes: [CFString: Any] = [
+            kCVPixelBufferPoolAllocationThresholdKey: Self.maximumPixelBufferCount
         ]
         var pixelBuffer: CVPixelBuffer?
-        guard CVPixelBufferCreate(
+        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
             kCFAllocatorDefault,
-            width,
-            height,
-            kCVPixelFormatType_32BGRA,
-            attributes as CFDictionary,
+            pixelBufferPool,
+            allocationAttributes as CFDictionary,
             &pixelBuffer
         ) == kCVReturnSuccess, let pixelBuffer else { return nil }
         guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else { return nil }
@@ -843,14 +901,14 @@ final class NDIReceiver {
 
         let destinationStride = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let bytesPerRow = width * 4
-        for row in 0..<height {
-            let sourceRow = sourceData.advanced(by: row * Int(frame.stride))
-            let destinationRow = destinationData.advanced(by: row * destinationStride)
-            memcpy(destinationRow, sourceRow, bytesPerRow)
-            if !frame.hasAlpha {
-                for pixel in 0..<width {
-                    destinationRow.storeBytes(of: UInt8(255), toByteOffset: pixel * 4 + 3, as: UInt8.self)
-                }
+        let sourceStride = Int(frame.stride)
+        if destinationStride == sourceStride {
+            memcpy(destinationData, sourceData, destinationStride * height)
+        } else {
+            for row in 0..<height {
+                let sourceRow = sourceData.advanced(by: row * sourceStride)
+                let destinationRow = destinationData.advanced(by: row * destinationStride)
+                memcpy(destinationRow, sourceRow, bytesPerRow)
             }
         }
         return pixelBuffer

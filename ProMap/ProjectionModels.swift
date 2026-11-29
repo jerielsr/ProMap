@@ -48,10 +48,55 @@ struct MeshWarp: Codable, Equatable {
 
 enum SurfaceMaskKind: String, CaseIterable, Codable, Identifiable {
     case rectangle = "Rectangle"
-    case cross = "Cross"
     case polygon = "Polygon"
 
     var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let value = try container.decode(String.self)
+        if value == "Cross" {
+            self = .polygon
+        } else if let decoded = Self(rawValue: value) {
+            self = decoded
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown surface mask kind: \(value)"
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+enum LayerBlendMode: String, CaseIterable, Codable, Identifiable {
+    case normal = "Normal"
+    case add = "Add"
+    case multiply = "Multiply"
+    case screen = "Screen"
+    case overlay = "Overlay"
+    case lighten = "Lighten"
+    case darken = "Darken"
+    case difference = "Difference"
+
+    var id: String { rawValue }
+
+    var shaderValue: UInt32 {
+        switch self {
+        case .normal: return 0
+        case .add: return 1
+        case .multiply: return 2
+        case .screen: return 3
+        case .overlay: return 4
+        case .lighten: return 5
+        case .darken: return 6
+        case .difference: return 7
+        }
+    }
 }
 
 struct ProjectionOutput: Codable, Identifiable, Equatable {
@@ -268,6 +313,11 @@ enum VisualGeneratorKind: String, Codable, CaseIterable, Identifiable {
     case gradient
     case stars
     case clouds
+    case colorWash = "color-wash"
+    case noise
+    case checkerboard
+    case alignmentGrid = "alignment-grid"
+    case particles
 
     var id: String { rawValue }
 
@@ -277,6 +327,11 @@ enum VisualGeneratorKind: String, Codable, CaseIterable, Identifiable {
         case .gradient: return 2
         case .stars: return 3
         case .clouds: return 4
+        case .colorWash: return 5
+        case .noise: return 6
+        case .checkerboard: return 7
+        case .alignmentGrid: return 8
+        case .particles: return 9
         }
     }
 }
@@ -353,6 +408,44 @@ struct VisualGenerator: Codable, Equatable, Identifiable {
             secondaryColor: SurfaceEffectColor(red: 0.48, green: 0.3, blue: 0.66),
             speed: 0.045,
             scale: 1.1
+        ),
+        VisualGenerator(
+            name: "Aurora Wash",
+            kind: .colorWash,
+            primaryColor: SurfaceEffectColor(red: 0.015, green: 0.11, blue: 0.17),
+            secondaryColor: SurfaceEffectColor(red: 0.25, green: 0.08, blue: 0.42),
+            speed: 0.035,
+            scale: 1.4
+        ),
+        VisualGenerator(
+            name: "Soft Noise",
+            kind: .noise,
+            primaryColor: SurfaceEffectColor(red: 0.025, green: 0.035, blue: 0.12),
+            secondaryColor: SurfaceEffectColor(red: 0.3, green: 0.38, blue: 0.62),
+            speed: 0.025,
+            scale: 1.2
+        ),
+        VisualGenerator(
+            name: "Alignment Checkerboard",
+            kind: .checkerboard,
+            primaryColor: SurfaceEffectColor(red: 0.025, green: 0.025, blue: 0.025),
+            secondaryColor: SurfaceEffectColor(red: 0.9, green: 0.9, blue: 0.9),
+            scale: 1.2
+        ),
+        VisualGenerator(
+            name: "Alignment Grid",
+            kind: .alignmentGrid,
+            primaryColor: SurfaceEffectColor(red: 0.015, green: 0.015, blue: 0.02),
+            secondaryColor: SurfaceEffectColor(red: 0.2, green: 0.85, blue: 0.55),
+            scale: 1
+        ),
+        VisualGenerator(
+            name: "Floating Lights",
+            kind: .particles,
+            primaryColor: SurfaceEffectColor(red: 0.008, green: 0.015, blue: 0.06),
+            secondaryColor: SurfaceEffectColor(red: 0.55, green: 0.78, blue: 1),
+            speed: 0.07,
+            scale: 1.2
         )
     ]
 
@@ -585,8 +678,23 @@ struct SurfaceContentTransform: Codable, Equatable {
 enum ProjectionMaskOperation: String, Codable, CaseIterable, Identifiable {
     case include
     case exclude
+    case intersect
 
     var id: String { rawValue }
+}
+
+enum ProjectionAlphaMaskChannel: String, Codable, CaseIterable, Identifiable {
+    case transparency
+    case luminance
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .transparency: return "Transparency"
+        case .luminance: return "Luminance"
+        }
+    }
 }
 
 struct ProjectionMaskPath: Codable, Identifiable, Equatable {
@@ -608,6 +716,31 @@ struct ProjectionMaskPath: Codable, Identifiable, Equatable {
     }
 }
 
+struct LayerMask: Codable, Equatable {
+    static let maximumPointCount = 32
+
+    var points: [NormalizedPoint]
+    var feather: Double
+    var isInverted: Bool
+
+    init(
+        points: [NormalizedPoint] = ProjectionSurface.rectanglePoints,
+        feather: Double = 0,
+        isInverted: Bool = false
+    ) {
+        let normalizedPoints = Array(points.prefix(Self.maximumPointCount)).map { $0.clamped() }
+        self.points = normalizedPoints.count >= 3 ? normalizedPoints : ProjectionSurface.rectanglePoints
+        self.feather = min(max(feather.isFinite ? feather : 0, 0), 0.25)
+        self.isInverted = isInverted
+    }
+
+    static let rectangle = LayerMask()
+
+    func sanitized() -> LayerMask {
+        LayerMask(points: points, feather: feather, isInverted: isInverted)
+    }
+}
+
 struct ProjectionSurface: Codable, Identifiable, Equatable {
     var id: UUID
     var name: String
@@ -617,6 +750,9 @@ struct ProjectionSurface: Codable, Identifiable, Equatable {
     var maskPoints: [NormalizedPoint]
     var additionalMaskPaths: [ProjectionMaskPath]?
     var maskFeather: Double?
+    var maskExpansion: Double?
+    var alphaMaskPath: String?
+    var alphaMaskChannel: ProjectionAlphaMaskChannel?
     var meshWarp: MeshWarp?
     var isMaskInverted: Bool
     var sourcePath: String?
@@ -653,6 +789,9 @@ struct ProjectionSurface: Codable, Identifiable, Equatable {
         self.maskPoints = maskPoints
         additionalMaskPaths = nil
         maskFeather = nil
+        maskExpansion = nil
+        alphaMaskPath = nil
+        alphaMaskChannel = nil
         meshWarp = nil
         isMaskInverted = false
         self.sourcePath = sourcePath
@@ -701,52 +840,9 @@ struct ProjectionSurface: Codable, Identifiable, Equatable {
     }
 
     var hasUsableGeometry: Bool {
-        ProjectiveTransform.isConvexQuad(corners) && hasValidMeshWarp
+        ProjectiveTransform.isConvexQuad(corners)
     }
 
-    var meshGridPoints: [NormalizedPoint]? {
-        guard meshWarp != nil else { return nil }
-        let warp = meshWarp?.sanitized() ?? MeshWarp()
-        let divisions = warp.subdivisionCount
-        let side = divisions + 1
-        let offsets = warp.controlOffsets
-        var points: [NormalizedPoint] = []
-        for row in 0..<side {
-            for column in 0..<side {
-                let source = NormalizedPoint(Double(column) / Double(divisions), Double(row) / Double(divisions))
-                guard let base = ProjectiveTransform.sourceToOutput(source, corners: corners) else { return nil }
-                let offsetIndex = (row > 0 && row < divisions && column > 0 && column < divisions)
-                    ? (row - 1) * (divisions - 1) + column - 1
-                    : nil
-                let offset = offsetIndex.flatMap { offsets.indices.contains($0) ? offsets[$0] : nil } ?? NormalizedPoint(0, 0)
-                points.append(NormalizedPoint(base.x + offset.x, base.y + offset.y))
-            }
-        }
-        return points
-    }
-
-    var hasValidMeshWarp: Bool {
-        guard meshWarp != nil else { return true }
-        let divisions = meshWarp?.subdivisionCount ?? 3
-        let side = divisions + 1
-        guard let grid = meshGridPoints, grid.count == side * side else { return false }
-        guard grid.allSatisfy({ $0.x >= 0 && $0.x <= 1 && $0.y >= 0 && $0.y <= 1 }) else { return false }
-        let expectedOrientation = ProjectiveTransform.signedArea(corners) >= 0 ? 1.0 : -1.0
-        for row in 0..<divisions {
-            for column in 0..<divisions {
-                let topLeft = grid[row * side + column]
-                let topRight = grid[row * side + column + 1]
-                let bottomLeft = grid[(row + 1) * side + column]
-                let bottomRight = grid[(row + 1) * side + column + 1]
-                let areas = [
-                    ProjectiveTransform.signedArea([topLeft, topRight, bottomRight]),
-                    ProjectiveTransform.signedArea([topLeft, bottomRight, bottomLeft])
-                ]
-                guard areas.allSatisfy({ $0 * expectedOrientation > 0.000001 }) else { return false }
-            }
-        }
-        return true
-    }
 }
 
 struct MappingDocument: Codable {
@@ -763,7 +859,43 @@ struct MappingDocument: Codable {
     }
 
     var sourcePaths: [String] {
-        Array(Set(surfaces.compactMap(\.sourcePath))).sorted()
+        Array(Set(surfaces.compactMap(\.sourcePath) + surfaces.compactMap(\.alphaMaskPath))).sorted()
+    }
+}
+
+struct VideoPlaybackRange: Codable, Equatable {
+    var inPoint: Double
+    var outPoint: Double?
+
+    init(inPoint: Double = 0, outPoint: Double? = nil) {
+        self.inPoint = max(inPoint.isFinite ? inPoint : 0, 0)
+        if let outPoint, outPoint.isFinite, outPoint > self.inPoint {
+            self.outPoint = outPoint
+        } else {
+            self.outPoint = nil
+        }
+    }
+
+    func clamped(to duration: Double) -> VideoPlaybackRange {
+        guard duration.isFinite, duration > 0 else { return self }
+        let end = min(outPoint ?? duration, duration)
+        let start = min(inPoint, max(end - (1.0 / 600.0), 0))
+        return VideoPlaybackRange(
+            inPoint: start,
+            outPoint: end >= duration - 0.0001 ? nil : end
+        )
+    }
+
+    var isTrimmed: Bool { inPoint > 0 || outPoint != nil }
+
+    private enum CodingKeys: String, CodingKey { case inPoint, outPoint }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            inPoint: try values.decodeIfPresent(Double.self, forKey: .inPoint) ?? 0,
+            outPoint: try values.decodeIfPresent(Double.self, forKey: .outPoint)
+        )
     }
 }
 
@@ -775,7 +907,10 @@ struct SavedLayerState: Codable, Identifiable, Equatable {
     var isSolo: Bool?
     var isLocked: Bool?
     var opacity: Double
+    var groupName: String?
     var contentTransform: SurfaceContentTransform?
+    var layerMask: LayerMask?
+    var blendMode: LayerBlendMode?
     var isPlaying: Bool
     var playbackTime: Double
     var playbackRate: Double?
@@ -784,6 +919,7 @@ struct SavedLayerState: Codable, Identifiable, Equatable {
     var audioVolume: Double?
     var audioDelayMilliseconds: Double?
     var isLooping: Bool?
+    var playbackRange: VideoPlaybackRange?
 
     init(
         id: UUID = UUID(),
@@ -793,7 +929,10 @@ struct SavedLayerState: Codable, Identifiable, Equatable {
         isSolo: Bool? = nil,
         isLocked: Bool? = nil,
         opacity: Double = 1,
+        groupName: String? = nil,
         contentTransform: SurfaceContentTransform? = nil,
+        layerMask: LayerMask? = nil,
+        blendMode: LayerBlendMode? = nil,
         isPlaying: Bool = false,
         playbackTime: Double = 0,
         playbackRate: Double? = nil,
@@ -801,7 +940,8 @@ struct SavedLayerState: Codable, Identifiable, Equatable {
         isAudioMuted: Bool? = nil,
         audioVolume: Double? = nil,
         audioDelayMilliseconds: Double? = nil,
-        isLooping: Bool? = nil
+        isLooping: Bool? = nil,
+        playbackRange: VideoPlaybackRange? = nil
     ) {
         self.id = id
         self.sourcePath = sourcePath
@@ -810,7 +950,11 @@ struct SavedLayerState: Codable, Identifiable, Equatable {
         self.isSolo = isSolo
         self.isLocked = isLocked
         self.opacity = min(max(opacity, 0), 1)
+        let cleanedGroupName = groupName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.groupName = cleanedGroupName.flatMap { $0.isEmpty ? nil : String($0.prefix(80)) }
         self.contentTransform = contentTransform?.sanitized()
+        self.layerMask = layerMask?.sanitized()
+        self.blendMode = blendMode
         self.isPlaying = isPlaying
         self.playbackTime = max(playbackTime, 0)
         self.playbackRate = playbackRate.map { min(max($0.isFinite ? $0 : 1, 0.25), 2) }
@@ -819,11 +963,34 @@ struct SavedLayerState: Codable, Identifiable, Equatable {
         self.audioVolume = audioVolume.map { min(max($0, 0), 1) }
         self.audioDelayMilliseconds = audioDelayMilliseconds.map { min(max($0.isFinite ? $0 : 0, 0), 500) }
         self.isLooping = isLooping
+        self.playbackRange = playbackRange
+    }
+}
+
+struct SceneSurfaceGeometry: Codable, Equatable {
+    var corners: [NormalizedPoint]
+    var maskKind: SurfaceMaskKind
+    var maskPoints: [NormalizedPoint]
+    var additionalMaskPaths: [ProjectionMaskPath]?
+    var maskFeather: Double?
+    var maskExpansion: Double?
+    var meshWarp: MeshWarp?
+
+    init(surface: ProjectionSurface) {
+        corners = surface.corners
+        maskKind = surface.maskKind
+        maskPoints = surface.maskPoints
+        additionalMaskPaths = surface.additionalMaskPaths
+        maskFeather = surface.maskFeather
+        maskExpansion = surface.maskExpansion
+        meshWarp = surface.meshWarp
     }
 }
 
 struct SceneSurfaceState: Codable, Equatable {
     var surfaceID: UUID
+    var surfaceSnapshot: ProjectionSurface?
+    var geometry: SceneSurfaceGeometry?
     var sourcePath: String?
     var usesLayerStack: Bool
     var isVisible: Bool
@@ -833,6 +1000,9 @@ struct SceneSurfaceState: Codable, Equatable {
     var opacity: Double
     var colorCorrection: SurfaceColorCorrection?
     var effectStack: [SurfaceEffect]?
+    var contentTransform: SurfaceContentTransform?
+    var alphaMaskPath: String?
+    var alphaMaskChannel: ProjectionAlphaMaskChannel?
     var audioMuted: Bool?
     var audioVolume: Double?
     var audioDelayMilliseconds: Double?
@@ -840,6 +1010,7 @@ struct SceneSurfaceState: Codable, Equatable {
     var isPlaying: Bool?
     var playbackTime: Double?
     var playbackRate: Double?
+    var playbackRange: VideoPlaybackRange?
 
     init(
         surface: ProjectionSurface,
@@ -849,9 +1020,15 @@ struct SceneSurfaceState: Codable, Equatable {
         isLooping: Bool? = nil,
         isPlaying: Bool? = nil,
         playbackTime: Double? = nil,
-        playbackRate: Double? = nil
+        playbackRate: Double? = nil,
+        contentTransform: SurfaceContentTransform? = nil,
+        alphaMaskPath: String? = nil,
+        alphaMaskChannel: ProjectionAlphaMaskChannel? = nil,
+        playbackRange: VideoPlaybackRange? = nil
     ) {
         surfaceID = surface.id
+        surfaceSnapshot = surface
+        geometry = SceneSurfaceGeometry(surface: surface)
         sourcePath = surface.sourcePath
         usesLayerStack = surface.usesLayerStack
         isVisible = surface.isVisible
@@ -861,6 +1038,9 @@ struct SceneSurfaceState: Codable, Equatable {
         opacity = surface.opacity
         colorCorrection = surface.colorCorrection
         effectStack = surface.effectStack
+        self.contentTransform = (contentTransform ?? surface.contentTransform)?.sanitized()
+        self.alphaMaskPath = alphaMaskPath ?? surface.alphaMaskPath
+        self.alphaMaskChannel = alphaMaskChannel ?? surface.alphaMaskChannel
         self.audioMuted = audioMuted
         self.audioVolume = audioVolume.map { min(max($0, 0), 1) }
         self.audioDelayMilliseconds = audioDelayMilliseconds.map { min(max($0.isFinite ? $0 : 0, 0), 500) }
@@ -868,6 +1048,7 @@ struct SceneSurfaceState: Codable, Equatable {
         self.isPlaying = isPlaying
         self.playbackTime = playbackTime.map { max($0.isFinite ? $0 : 0, 0) }
         self.playbackRate = playbackRate.map { min(max($0.isFinite ? $0 : 1, 0.25), 2) }
+        self.playbackRange = playbackRange
     }
 }
 
@@ -880,6 +1061,7 @@ struct SavedSourceAudioState: Codable, Equatable, Identifiable {
     var isPlaying: Bool?
     var playbackTime: Double?
     var playbackRate: Double?
+    var playbackRange: VideoPlaybackRange?
 
     var id: String { sourcePath }
 
@@ -891,7 +1073,8 @@ struct SavedSourceAudioState: Codable, Equatable, Identifiable {
         isLooping: Bool? = nil,
         isPlaying: Bool? = nil,
         playbackTime: Double? = nil,
-        playbackRate: Double? = nil
+        playbackRate: Double? = nil,
+        playbackRange: VideoPlaybackRange? = nil
     ) {
         self.sourcePath = sourcePath
         self.audioMuted = audioMuted
@@ -901,6 +1084,7 @@ struct SavedSourceAudioState: Codable, Equatable, Identifiable {
         self.isPlaying = isPlaying
         self.playbackTime = playbackTime.map { max($0.isFinite ? $0 : 0, 0) }
         self.playbackRate = playbackRate.map { min(max($0.isFinite ? $0 : 1, 0.25), 2) }
+        self.playbackRange = playbackRange
     }
 }
 
@@ -909,7 +1093,11 @@ struct ScenePreset: Codable, Identifiable, Equatable {
     var name: String
     var layers: [SavedLayerState]
     var surfaces: [SceneSurfaceState]
+    /// New scenes restore the full ordered mask list. `nil` keeps older show files
+    /// on their original merge-by-ID recall behavior.
+    var surfaceSetIsComplete: Bool?
     var isBlackout: Bool?
+    var outputIntensity: Double?
     var operatorNotes: String?
     var autoAdvanceAfter: TimeInterval?
 
@@ -918,7 +1106,9 @@ struct ScenePreset: Codable, Identifiable, Equatable {
         name: String,
         layers: [SavedLayerState],
         surfaces: [SceneSurfaceState],
+        surfaceSetIsComplete: Bool? = nil,
         isBlackout: Bool? = nil,
+        outputIntensity: Double? = nil,
         operatorNotes: String? = nil,
         autoAdvanceAfter: TimeInterval? = nil
     ) {
@@ -926,7 +1116,9 @@ struct ScenePreset: Codable, Identifiable, Equatable {
         self.name = String(name.prefix(120))
         self.layers = layers
         self.surfaces = surfaces
+        self.surfaceSetIsComplete = surfaceSetIsComplete
         self.isBlackout = isBlackout
+        self.outputIntensity = outputIntensity.map { min(max($0.isFinite ? $0 : 1, 0), 1) }
         self.operatorNotes = operatorNotes.map { String($0.prefix(2000)) }
         self.autoAdvanceAfter = autoAdvanceAfter.map { min(max($0.isFinite ? $0 : 0, 0), 3600) }
     }
@@ -961,8 +1153,10 @@ struct ShowDocument: Codable {
         Array(Set(
             layers.map(\.sourcePath)
                 + surfaces.compactMap(\.sourcePath)
+                + surfaces.compactMap(\.alphaMaskPath)
                 + scenes.flatMap { $0.layers.map(\.sourcePath) }
                 + scenes.flatMap { $0.surfaces.compactMap(\.sourcePath) }
+                + scenes.flatMap { $0.surfaces.compactMap(\.alphaMaskPath) }
                 + (sourceAudio ?? []).map(\.sourcePath)
         )).sorted()
     }
@@ -972,6 +1166,7 @@ struct ShowDocument: Codable {
         copy.surfaces = surfaces.map { surface in
             var updated = surface
             updated.sourcePath = surface.sourcePath.map(transform)
+            updated.alphaMaskPath = surface.alphaMaskPath.map(transform)
             return updated
         }
         copy.layers = layers.map { layer in
@@ -989,6 +1184,7 @@ struct ShowDocument: Codable {
             updated.surfaces = scene.surfaces.map { surface in
                 var remapped = surface
                 remapped.sourcePath = surface.sourcePath.map(transform)
+                remapped.alphaMaskPath = surface.alphaMaskPath.map(transform)
                 return remapped
             }
             return updated

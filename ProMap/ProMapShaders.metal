@@ -18,6 +18,33 @@ vertex VertexOutput surfaceVertex(
     return output;
 }
 
+vertex VertexOutput fastMappingVertex(
+    uint vertexID [[vertex_id]],
+    constant float4 *packedVertices [[buffer(0)]]
+) {
+    float4 coordinates = packedVertices[vertexID * 2u];
+    float clipW = packedVertices[vertexID * 2u + 1u].x;
+    float2 clipPosition = float2(coordinates.x * 2.0 - 1.0, 1.0 - coordinates.y * 2.0);
+    VertexOutput output;
+    output.position = float4(clipPosition * clipW, 0.0, clipW);
+    output.sourceUV = coordinates.zw;
+    return output;
+}
+
+fragment float4 fastNDIFragment(
+    VertexOutput input [[stage_in]],
+    texture2d<float> sourceTexture [[texture(0)]],
+    constant float4 &settings [[buffer(0)]],
+    constant uint &sourceIsOpaque [[buffer(1)]]
+) {
+    constexpr sampler sourceSampler(address::clamp_to_edge, filter::linear);
+    float4 color = sourceTexture.sample(sourceSampler, input.sourceUV);
+    if (sourceIsOpaque != 0u) color.a = 1.0;
+    color.rgb *= settings.y;
+    color.a *= settings.x;
+    return color;
+}
+
 bool pointInPolygon(float2 point, constant float2 *polygon, uint count) {
     if (count < 3) return true;
     bool inside = false;
@@ -45,8 +72,7 @@ float3 calibrationColor(
     float2 uv,
     float pattern,
     constant float2 *maskPoints,
-    constant uint *maskPathPointCounts,
-    uint maskPathCount
+    uint maskPointCount
 ) {
     if (pattern < 1.5) {
         float2 grid = abs(fract(uv * 10.0) - 0.5);
@@ -68,18 +94,13 @@ float3 calibrationColor(
         return bars[bar];
     }
     float nearestEdge = 1.0;
-    uint pointOffset = 0;
-    for (uint pathIndex = 0; pathIndex < maskPathCount; pathIndex++) {
-        uint pointCount = maskPathPointCounts[pathIndex];
-        for (uint index = 0; index < pointCount; index++) {
-            uint next = (index + 1) % pointCount;
-            nearestEdge = min(nearestEdge, distanceToSegment(
-                uv,
-                maskPoints[pointOffset + index],
-                maskPoints[pointOffset + next]
-            ));
-        }
-        pointOffset += pointCount;
+    for (uint index = 0; index < maskPointCount; index++) {
+        uint next = (index + 1) % maskPointCount;
+        nearestEdge = min(nearestEdge, distanceToSegment(
+            uv,
+            maskPoints[index],
+            maskPoints[next]
+        ));
     }
     return nearestEdge < 0.012 ? float3(0.2, 1.0, 0.55) : float3(0.025);
 }
@@ -192,7 +213,55 @@ float3 generatedSourceColor(
     float2 cloudSpace = uv * (3.2 * scale) + direction * time * 0.018;
     float cloud = cloudNoise(cloudSpace);
     float coverage = smoothstep(0.34, 0.76, cloud);
-    return mix(primaryColor.rgb, secondaryColor.rgb, coverage);
+    if (kind < 4.5) return mix(primaryColor.rgb, secondaryColor.rgb, coverage);
+
+    if (kind < 5.5) {
+        float2 washDirection = float2(cos(primaryColor.a), sin(primaryColor.a));
+        float along = dot(uv - 0.5, washDirection);
+        float across = dot(uv - 0.5, float2(-washDirection.y, washDirection.x));
+        float wave = sin(along * (5.0 * scale) - time * 0.7
+            + sin(across * (4.0 * scale) + time * 0.31) * 1.4);
+        return mix(primaryColor.rgb, secondaryColor.rgb, smoothstep(-0.72, 0.72, wave));
+    }
+
+    if (kind < 6.5) {
+        float2 noiseSpace = uv * (7.0 * scale) + direction * time * 0.08;
+        float contrast = smoothstep(0.2, 0.8, cloudNoise(noiseSpace));
+        return mix(primaryColor.rgb, secondaryColor.rgb, contrast);
+    }
+
+    if (kind < 7.5) {
+        float2 cell = floor(uv * (12.0 * scale));
+        float checker = fmod(cell.x + cell.y, 2.0);
+        return mix(primaryColor.rgb, secondaryColor.rgb, checker);
+    }
+
+    if (kind < 8.5) {
+        float2 gridPosition = uv * (10.0 * scale);
+        float2 cellPosition = fract(gridPosition);
+        float2 distanceToLine = min(cellPosition, 1.0 - cellPosition);
+        float line = 1.0 - smoothstep(0.012, 0.03, min(distanceToLine.x, distanceToLine.y));
+        float centerLine = max(
+            1.0 - smoothstep(0.004, 0.009, abs(uv.x - 0.5)),
+            1.0 - smoothstep(0.004, 0.009, abs(uv.y - 0.5))
+        );
+        return mix(primaryColor.rgb, secondaryColor.rgb, max(line, centerLine));
+    }
+
+    float2 particleSpace = uv * float2(10.0, 6.0) * scale;
+    float2 particleCell = floor(particleSpace);
+    float particleSeed = hash21(particleCell);
+    float particlePhase = time * (0.2 + particleSeed * 0.35) + particleSeed * 6.2831853;
+    float2 particleCenter = 0.5 + 0.24 * float2(
+        cos(particlePhase + primaryColor.a),
+        sin(particlePhase + primaryColor.a)
+    );
+    float2 particlePosition = fract(particleSpace) - particleCenter;
+    float particleRadius = mix(0.018, 0.065, hash21(particleCell + float2(4.2)));
+    float particleShape = 1.0 - smoothstep(particleRadius * 0.25, particleRadius, length(particlePosition));
+    float twinkle = 0.35 + 0.65 * (0.5 + 0.5 * sin(particlePhase * 1.7));
+    float particle = particleShape * twinkle * step(0.67, particleSeed);
+    return mix(primaryColor.rgb, secondaryColor.rgb, particle);
 }
 
 fragment float4 texturedFragment(
@@ -201,7 +270,7 @@ fragment float4 texturedFragment(
     constant float *homography [[buffer(0)]],
     constant float2 &outputSize [[buffer(1)]],
     constant float2 *maskPoints [[buffer(2)]],
-    constant uint &maskPathCount [[buffer(3)]],
+    constant uint &maskPointCount [[buffer(3)]],
     constant float4 &settings [[buffer(4)]],
     constant float4 &colorAdjustments [[buffer(5)]],
     constant float3 &rgbGain [[buffer(6)]],
@@ -209,87 +278,31 @@ fragment float4 texturedFragment(
     constant float4 *effectParameters [[buffer(8)]],
     constant float4 *effectColors [[buffer(9)]],
     constant uint &effectCount [[buffer(10)]],
-    constant float &maskFeather [[buffer(11)]],
-    constant uint &useMeshWarp [[buffer(12)]],
-    constant float4 &edgeBlendWidths [[buffer(13)]],
-    constant uint *maskPathPointCounts [[buffer(14)]],
-    constant uint *maskPathOperations [[buffer(15)]],
     constant float4 &contentTransform [[buffer(16)]],
     constant float &contentRotation [[buffer(17)]],
     constant uint &contentFlips [[buffer(18)]],
-    constant float2 *outputMaskPoints [[buffer(19)]],
-    constant uint *outputMaskPointCounts [[buffer(20)]],
-    constant uint &outputMaskCount [[buffer(21)]],
-    constant float &outputMaskFeather [[buffer(22)]],
     constant float4 &generatorParameters [[buffer(23)]],
     constant float4 &generatorPrimaryColor [[buffer(24)]],
     constant float4 &generatorSecondaryColor [[buffer(25)]],
     constant float4 &layerContentTransform [[buffer(26)]],
     constant float &layerContentRotation [[buffer(27)]],
     constant uint &layerContentFlips [[buffer(28)]],
-    constant float2 &contentSkew [[buffer(29)]],
-    constant float2 &layerContentSkew [[buffer(30)]]
+    constant float4 &contentSkew [[buffer(29)]],
+    constant float4 &layerContentSkewAndSourceFlags [[buffer(30)]]
 ) {
+    uint sourceFlags = uint(max(round(layerContentSkewAndSourceFlags.z), 0.0));
+    bool sourceIsOpaque = (sourceFlags & 2u) != 0u;
     constexpr sampler sourceSampler(address::clamp_to_edge, filter::linear);
     float2 outputUV = input.position.xy / outputSize;
-    float outputMaskCoverage = 0.0;
-    uint outputPointOffset = 0;
-    for (uint pathIndex = 0; pathIndex < outputMaskCount; pathIndex++) {
-        uint pointCount = outputMaskPointCounts[pathIndex];
-        bool insidePath = pointInPolygon(outputUV, outputMaskPoints + outputPointOffset, pointCount);
-        float edgeDistance = 1.0;
-        for (uint index = 0; index < pointCount; index++) {
-            uint next = (index + 1) % pointCount;
-            edgeDistance = min(edgeDistance, distanceToSegment(
-                outputUV,
-                outputMaskPoints[outputPointOffset + index],
-                outputMaskPoints[outputPointOffset + next]
-            ));
-        }
-        float pathCoverage = outputMaskFeather > 0.000001
-            ? (insidePath ? smoothstep(0.0, outputMaskFeather, edgeDistance) : 0.0)
-            : (insidePath ? 1.0 : 0.0);
-        outputMaskCoverage = max(outputMaskCoverage, pathCoverage);
-        outputPointOffset += pointCount;
-    }
     float denominator = homography[6] * outputUV.x + homography[7] * outputUV.y + homography[8];
     if (abs(denominator) < 0.000001) return float4(0.0);
-    float2 sourceUV = input.sourceUV;
-    if (useMeshWarp == 0u) {
-        sourceUV = float2(
-            (homography[0] * outputUV.x + homography[1] * outputUV.y + homography[2]) / denominator,
-            (homography[3] * outputUV.x + homography[4] * outputUV.y + homography[5]) / denominator
-        );
-    }
+    float2 sourceUV = float2(
+        (homography[0] * outputUV.x + homography[1] * outputUV.y + homography[2]) / denominator,
+        (homography[3] * outputUV.x + homography[4] * outputUV.y + homography[5]) / denominator
+    );
     if (any(sourceUV < 0.0) || any(sourceUV > 1.0)) return float4(0.0);
 
-    float includeCoverage = 0.0;
-    float exclusionCoverage = 0.0;
-    uint pointOffset = 0;
-    for (uint pathIndex = 0; pathIndex < maskPathCount; pathIndex++) {
-        uint pointCount = maskPathPointCounts[pathIndex];
-        bool insidePath = pointInPolygon(sourceUV, maskPoints + pointOffset, pointCount);
-        float pathEdgeDistance = 1.0;
-        for (uint index = 0; index < pointCount; index++) {
-            uint next = (index + 1) % pointCount;
-            pathEdgeDistance = min(pathEdgeDistance, distanceToSegment(
-                sourceUV,
-                maskPoints[pointOffset + index],
-                maskPoints[pointOffset + next]
-            ));
-        }
-        float pathCoverage = maskFeather > 0.000001
-            ? (insidePath ? smoothstep(0.0, maskFeather, pathEdgeDistance) : 0.0)
-            : (insidePath ? 1.0 : 0.0);
-        if (maskPathOperations[pathIndex] == 0u) {
-            includeCoverage = max(includeCoverage, pathCoverage);
-        } else {
-            exclusionCoverage = max(exclusionCoverage, pathCoverage);
-        }
-        pointOffset += pointCount;
-    }
-    float maskCoverage = min(includeCoverage, 1.0 - exclusionCoverage);
-    if (settings.w > 0.5) maskCoverage = 1.0 - maskCoverage;
+    float maskCoverage = pointInPolygon(sourceUV, maskPoints, maskPointCount) ? 1.0 : 0.0;
     if (maskCoverage <= 0.0) return float4(0.0);
 
     float4 color;
@@ -298,12 +311,14 @@ fragment float4 texturedFragment(
             sourceUV,
             settings.z,
             maskPoints,
-            maskPathPointCounts,
-            maskPathCount
+            maskPointCount
         ), 1.0);
     } else {
         float2 contentCenter = sourceUV - 0.5;
-        contentCenter += float2(contentSkew.x * contentCenter.y, contentSkew.y * contentCenter.x);
+        contentCenter += float2(
+            contentSkew.x * contentCenter.y,
+            contentSkew.y * contentCenter.x
+        );
         if ((contentFlips & 1u) != 0u) contentCenter.x = -contentCenter.x;
         if ((contentFlips & 2u) != 0u) contentCenter.y = -contentCenter.y;
         float rotationCosine = cos(contentRotation);
@@ -314,7 +329,10 @@ fragment float4 texturedFragment(
         );
         float2 sampleUV = rotatedContent / max(contentTransform.xy, float2(0.1)) + 0.5 + contentTransform.zw;
         float2 layerCenter = sampleUV - 0.5;
-        layerCenter += float2(layerContentSkew.x * layerCenter.y, layerContentSkew.y * layerCenter.x);
+        layerCenter += float2(
+            layerContentSkewAndSourceFlags.x * layerCenter.y,
+            layerContentSkewAndSourceFlags.y * layerCenter.x
+        );
         if ((layerContentFlips & 1u) != 0u) layerCenter.x = -layerCenter.x;
         if ((layerContentFlips & 2u) != 0u) layerCenter.y = -layerCenter.y;
         float layerRotationCosine = cos(layerContentRotation);
@@ -334,6 +352,7 @@ fragment float4 texturedFragment(
             ), 1.0);
         } else {
             color = sourceTexture.sample(sourceSampler, sampleUV);
+            if (sourceIsOpaque) color.a = 1.0;
         }
         for (uint effectIndex = 0; effectIndex < effectCount; effectIndex++) {
             float4 parameters = effectParameters[effectIndex];
@@ -424,14 +443,11 @@ fragment float4 texturedFragment(
                 color.rgb = float3(step(parameters.y, luminance));
             }
         }
-        color.rgb = correctedColor(color.rgb, colorAdjustments, rgbGain, colorLooks);
+        if (settings.w > 0.5) {
+            color.rgb = correctedColor(color.rgb, colorAdjustments, rgbGain, colorLooks);
+        }
     }
     color.rgb *= settings.y;
-    float outputEdgeCoverage = 1.0;
-    if (edgeBlendWidths.x > 0.000001) outputEdgeCoverage *= smoothstep(0.0, edgeBlendWidths.x, outputUV.x);
-    if (edgeBlendWidths.y > 0.000001) outputEdgeCoverage *= smoothstep(0.0, edgeBlendWidths.y, 1.0 - outputUV.x);
-    if (edgeBlendWidths.z > 0.000001) outputEdgeCoverage *= smoothstep(0.0, edgeBlendWidths.z, outputUV.y);
-    if (edgeBlendWidths.w > 0.000001) outputEdgeCoverage *= smoothstep(0.0, edgeBlendWidths.w, 1.0 - outputUV.y);
-    color.a *= settings.x * maskCoverage * outputEdgeCoverage * (1.0 - outputMaskCoverage);
+    color.a *= settings.x * maskCoverage;
     return color;
 }

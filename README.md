@@ -9,8 +9,8 @@ ProMap is a native macOS projection-mapping and live-media application for multi
 - Choose a supported capture resolution and frame rate, see connection state and resume a known source when its device reconnects.
 - Browse imported media in a clip grid, assign a clip directly to the selected mask output, and control video playback.
 - Loop local video clips or play once with the final frame held; recall the loop choice with shows and scenes.
-- Scrub clips, step by frames, jump five seconds and set playback speed from 0.5× to 2×; scene and show recall preserve direct-mask video position and speed.
-- Add shader-generated solid colours, animated gradients, starfields and cloud textures for ambient surfaces without importing a media file; adjust their colours, speed, scale and direction in the clip grid.
+- Set video in/out points at the playhead, scrub within the active range, step by frames, jump five seconds and set playback speed from 0.5× to 2×; scene and show recall preserve the trim and playback position.
+- Add shader-generated solid colours, animated gradients, starfields, clouds, colour washes, noise and particles, plus checkerboard and alignment-grid visuals for ambient surfaces and calibration without importing a media file.
 - Control source mute and volume from each video clip; video audio starts muted to avoid unexpected playback.
 - Scale all video source levels with the master media volume setting.
 - Route video audio to a selected macOS audio output device.
@@ -22,11 +22,16 @@ ProMap is a native macOS projection-mapping and live-media application for multi
 - Build a cross or ceiling mask with editable polygons and multiple surfaces, each with its own source, mask and keystone on the same physical output.
 - Drag four output corners for perspective correction, move each edge independently with its canvas handle, adjust individual edge widths, or use symmetric horizontal/vertical keystone steps.
 - Create a Resolume-style vertical layer composition with one clip slot per track; load multiple local or live sources, reorder tracks, and adjust each source's zoom, position, rotation, skew, opacity and effects independently.
+- Search the clip grid by title, media type or live-source metadata, and use persistent Favourites and Recent filters for quick recall.
 - Enable GPU mesh warping with adjustable 2×2 through 6×6 cell grids for curved or irregular surfaces.
 - Enter precise normalized corner and mask coordinates; move, scale, rotate, reset, zoom, pan, snap and undo geometry edits.
+- Shift-select surfaces on one output to move, scale and rotate their mapped geometry as a group.
 - Edit masks in a dedicated canvas mode with larger numbered handles, one-click edge insertion, a numbered vertex selector, precision output-space nudging and contextual vertex removal.
-- Build one mask from multiple included regions and subtractive cutouts, then edit each path with the numbered vertex tools.
+- Build one mask from multiple included regions, intersection constraints and subtractive cutouts, then edit each path with the numbered vertex tools.
+- Intersect a mask with additional shapes to constrain its visible area.
+- Use an imported image's alpha or luminance channel as a source-space mask.
 - Soften polygon mask edges with a live feather control.
+- Expand or contract polygon masks in source space with a live adjustment control.
 - Add feathered output-space exclusion polygons that remain fixed while mapped surfaces move.
 - Adjust surface brightness, opacity, visibility and blackout independently; lock calibrated geometry.
 - Adjust master output intensity and blackout independently from per-surface controls.
@@ -36,17 +41,18 @@ ProMap is a native macOS projection-mapping and live-media application for multi
 - Use grid, checkerboard, color bars and surface-outline calibration patterns.
 - Save/load mapping presets, or save/load a show with media paths, layer playback states and named scenes.
 - Use the separate Playback workspace to auto-preview cues, then TAKE them to Program with Cut, Dissolve or Dip to Black transitions and configurable timing.
-- Autosave the active show after changes settle and every 30 seconds; keep a previous valid recovery snapshot.
+- Autosave the active show after changes settle and at a configurable 15-second to 5-minute interval; keep a previous valid recovery snapshot.
 - Open multiple fullscreen physical outputs or virtual 720p, 1080p, 4K or custom-size windows. Right-click an output to close it.
 - Use Performance, Balanced and Full Detail rendering profiles to adjust output frame rate and editor preview refresh/resolution without changing mapping coordinates or projector output resolution.
 - Open Diagnostics to inspect the active GPU, measured Metal frame rate and command time, process CPU and memory, cached texture allocation, media input rates and NDI/Syphon/output status.
 - Optionally publish the currently selected projector output as a named video-only NDI source at up to 30 FPS.
 - Receive two independent NDI video/audio sources when the NDI runtime is installed; assign each input to a different mask on one projector output. NDI clips include an input audio meter, mute/level and A/V delay controls; local videos include a meter and per-file A/V delay.
+- Reuse a bounded pool of Metal-compatible pixel buffers for NDI video frames, dropping frames under temporary GPU backpressure instead of allocating unbounded buffers.
 - Set the output window above the macOS menu bar from **ProMap → Settings**.
-- Optionally enable HTTP and OSC controls for master blackout/intensity, per-mask active/blackout/intensity, cue stepping and scene TAKE; both are disabled by default. FreeShow can use GET REST commands on the same Mac, including mask controls by unique name or persistent UUID. Token-protected remote calibration can edit surface corners from a phone or tablet on a trusted local network.
+- Optionally enable HTTP and OSC controls for master blackout/intensity, output freeze, per-mask active/blackout/intensity, cue stepping and scene TAKE; both are disabled by default. FreeShow can use GET REST commands on the same Mac, including mask controls by unique name or persistent UUID. Stream Deck/Companion can control freeze and read its state through the local API. Token-protected remote calibration can assign surfaces to outputs, adjust output edge blending, drag keystone corners and mask vertices, set surface brightness, choose calibration patterns, blackout output and take scenes from a phone or tablet on a trusted local network.
 - Optionally learn MIDI note/button controls for blackout, cue stepping and saved-scene TAKE; MIDI input is disabled by default.
 
-The virtual output is a resizable window with a fixed nominal render resolution. It helps develop and preview mappings without a projector, but it does not add a virtual display to macOS.
+The virtual output is a resizable window with a fixed nominal render resolution. It helps develop and preview mappings without a projector, but it does not add a virtual display to macOS. Live Editor's Media Library and Composition panels can be resized by dragging their dividers; ProMap remembers their widths. Choose a startup workspace in **ProMap → Settings → General**, or use **Last Used** to return to the workspace you last selected.
 
 ## Requirements
 
@@ -85,5 +91,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 - [Architecture and technical decisions](./docs/ARCHITECTURE.md)
 - [Development status and remaining work](./docs/DEVELOPMENT.md)
 - [Operator and calibration guide](./docs/USER_GUIDE.md)
+- [Church projector calibration checklist](./docs/CALIBRATION_GUIDE.md)
+- [Church starter show bundle](./Examples/Church%20Starter.promapshow/README.md)
 
 JSON show files store absolute media paths. **Project → Export Portable Show Bundle** copies available media into a `.promapshow` folder and stores relative paths; loading the bundle resolves those files in place. Missing files remain linked to their original paths, and capture devices remain live references. When loading any show with missing files, ProMap can search a selected folder and relink unique filename matches. Independent physical and virtual output canvases with per-edge blend falloff and output-space exclusion masks are implemented. NDI video/audio input and video output are available when the NDI runtime is installed; NDI output sends video only at up to 30 FPS and needs receiver validation. Syphon input and output use the bundled universal framework. Dedicated Stream Deck feedback, NDI interoperability, target-projector validation and Intel performance profiling remain. Mesh warping supports configurable 2×2 through 6×6 cell grids.

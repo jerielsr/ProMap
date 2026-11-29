@@ -6,6 +6,8 @@ enum ExternalControlCommand {
     case setBlackout(Bool)
     case setOutputActive(Bool)
     case setOutputIntensity(Double)
+    case setOutputFrozen(Bool)
+    case toggleOutputFrozen
     case setSurfaceActive(UUID, Bool)
     case setSurfaceBlackout(UUID, Bool)
     case setSurfaceIntensity(UUID, Double)
@@ -17,6 +19,9 @@ enum ExternalControlCommand {
     case takeScene(UUID)
     case takeSceneNamed(String)
     case setCorner(surfaceID: UUID, cornerIndex: Int, point: NormalizedPoint)
+    case setMaskPoint(surfaceID: UUID, pathID: UUID?, pointIndex: Int, outputPoint: NormalizedPoint)
+    case assignSurfaceToOutput(surfaceID: UUID, outputID: UUID)
+    case setCalibrationPattern(CalibrationPattern)
 }
 
 final class ExternalControlManager: ObservableObject {
@@ -60,6 +65,7 @@ final class ExternalControlManager: ObservableObject {
         let active: Bool?
         let value: Bool?
         let blackout: Bool?
+        let frozen: Bool?
         let name: String?
     }
 
@@ -72,6 +78,15 @@ final class ExternalControlManager: ObservableObject {
 
     private struct SceneNameRequest: Decodable {
         let name: String
+    }
+
+    private struct CalibrationPatternRequest: Decodable {
+        let value: String?
+        let pattern: String?
+    }
+
+    private struct SurfaceOutputRequest: Decodable {
+        let outputID: UUID
     }
 
     private static func queryValues(in requestTarget: String) -> [String: String] {
@@ -114,6 +129,11 @@ final class ExternalControlManager: ObservableObject {
         case "/v1/output/blackout/on": return .setBlackout(true)
         case "/v1/output/blackout/off": return .setBlackout(false)
         case "/v1/output/blackout/toggle": return .toggleBlackout
+        case "/v1/output/freeze/on": return .setOutputFrozen(true)
+        case "/v1/output/freeze/off": return .setOutputFrozen(false)
+        case "/v1/output/freeze/toggle": return .toggleOutputFrozen
+        case "/v1/output/freeze":
+            return Self.booleanValue(query["frozen"] ?? query["value"]).map(ExternalControlCommand.setOutputFrozen)
         case "/v1/output/blackout":
             return Self.booleanValue(query["value"] ?? query["blackout"]).map(ExternalControlCommand.setBlackout)
         case "/v1/output/active":
@@ -122,6 +142,10 @@ final class ExternalControlManager: ObservableObject {
             guard let value = Double(query["value"] ?? query["intensity"] ?? query["brightness"] ?? ""),
                   value.isFinite, (0...1).contains(value) else { return nil }
             return .setOutputIntensity(value)
+        case "/v1/calibration/pattern":
+            guard let rawPattern = query["value"] ?? query["pattern"],
+                  let pattern = CalibrationPattern(rawValue: rawPattern) else { return nil }
+            return .setCalibrationPattern(pattern)
         case "/v1/surface/active":
             guard let name = query["name"], !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let active = Self.booleanValue(query["active"] ?? query["value"]) else { return nil }
@@ -151,6 +175,10 @@ final class ExternalControlManager: ObservableObject {
             guard path.hasPrefix(surfacePrefix), components.count == 4,
                   let surfaceID = UUID(uuidString: String(components[2])) else { return nil }
             switch components[3] {
+            case "output":
+                return UUID(uuidString: query["outputID"] ?? "").map {
+                    .assignSurfaceToOutput(surfaceID: surfaceID, outputID: $0)
+                }
             case "active":
                 return Self.booleanValue(query["active"] ?? query["value"]).map { .setSurfaceActive(surfaceID, $0) }
             case "blackout":
@@ -165,6 +193,19 @@ final class ExternalControlManager: ObservableObject {
         }
     }
 
+    func mappingCommandForPOST(path: String, body: Data) -> ExternalControlCommand? {
+        let components = path.split(separator: "/")
+        guard components.count == 4,
+              components[0] == "v1",
+              let id = UUID(uuidString: String(components[2])) else { return nil }
+
+        if components[1] == "surface", components[3] == "output",
+           let request = try? JSONDecoder().decode(SurfaceOutputRequest.self, from: body) {
+            return .assignSurfaceToOutput(surfaceID: id, outputID: request.outputID)
+        }
+        return nil
+    }
+
     private static let calibrationHTML = #"""
     <!doctype html>
     <html lang="en">
@@ -172,40 +213,76 @@ final class ExternalControlManager: ObservableObject {
       <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
       <title>ProMap Remote Calibration</title>
       <style>
-        :root{color-scheme:dark;font:16px -apple-system,BlinkMacSystemFont,sans-serif;background:#11151c;color:#edf0f7}
-        body{margin:0;padding:18px;max-width:620px;margin-inline:auto}h1{font-size:20px;margin:0 0 6px}
-        p{color:#9aa4b5;font-size:13px}.card{background:#1b2230;border:1px solid #30394a;border-radius:12px;padding:14px;margin:12px 0}
-        label{display:block;color:#aeb8c8;font-size:12px;margin:10px 0 5px}select,input,button{font:inherit;color:inherit;background:#252e3e;border:1px solid #414d61;border-radius:7px;padding:10px;width:100%;box-sizing:border-box}
-        .row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.corners{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin:10px 0}
-        .corners button,.actions button{width:auto}.corners button.active{background:#5365e8;border-color:#8994ff}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1;min-width:120px}
-        button{cursor:pointer}#message{min-height:20px;color:#93d6b3;font-size:12px}.small{font-size:11px}
+        :root{color-scheme:dark;font:16px -apple-system,BlinkMacSystemFont,sans-serif;background:#10141b;color:#edf0f7}
+        *{box-sizing:border-box}body{margin:0;padding:18px;max-width:760px;margin-inline:auto}h1{font-size:21px;margin:0 0 6px}
+        p{color:#9aa4b5;font-size:13px;line-height:1.45}.card{background:#1b2230;border:1px solid #30394a;border-radius:12px;padding:14px;margin:12px 0}
+        label{display:block;color:#aeb8c8;font-size:12px;margin:10px 0 5px}select,input,button{font:inherit;color:inherit;background:#252e3e;border:1px solid #414d61;border-radius:7px;padding:10px;width:100%}
+        .row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1;min-width:120px;width:auto}
+        .corners{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin:10px 0}.corners button{padding:8px 4px;font-size:12px}.corners button.active{background:#5365e8;border-color:#8994ff}
+        button{cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}.canvas{display:block;width:100%;margin:10px 0;background:#0c1118;border:1px solid #384253;border-radius:8px;touch-action:none;user-select:none}
+        .outline{fill:#33415a55;stroke:#e6edff;stroke-width:3;vector-effect:non-scaling-stroke}.mask{stroke:#ffb547;stroke-width:3;fill:#ffb54722;vector-effect:non-scaling-stroke}
+        .mask.exclude{stroke:#ff6688;fill:#ff668822}.mask.intersect{stroke:#52d9cf;fill:#52d9cf22}.handle{stroke:#10141b;stroke-width:2;vector-effect:non-scaling-stroke;touch-action:none}
+        .handle.corner{fill:#f5f7ff}.handle.mask{fill:#ffb547}.handle.exclude{fill:#ff6688}.handle.intersect{fill:#52d9cf}
+        .hint{color:#8d99ac;font-size:11px;line-height:1.4}.value{float:right;font-variant-numeric:tabular-nums;color:#d9e1f0}
+        #message{min-height:20px;color:#93d6b3;font-size:12px;margin-top:8px}.danger{background:#702b36;border-color:#a83d4a}.primary{background:#4555d8;border-color:#6978ff}
       </style>
     </head>
     <body>
       <h1>ProMap Remote Calibration</h1>
-      <p>Select a surface and corner, enter its output position, then save. Coordinates use percentages of the output canvas.</p>
+      <p>Choose a surface, then drag its white keystone corners or colored mask vertices. Edits use the same normalized output space as the native mapping editor.</p>
       <section class="card">
         <label for="surface">Surface</label><select id="surface"></select>
-        <label>Corner</label><div class="corners" id="corners"></div>
+        <label for="surfaceOutput">Assigned output</label><select id="surfaceOutput"></select>
+        <svg class="canvas" id="canvas" viewBox="0 0 1000 562.5" preserveAspectRatio="xMidYMid meet" aria-label="Interactive surface mapping">
+          <polygon id="outline" class="outline"></polygon><polygon id="mask" class="mask"></polygon>
+          <g id="cornerHandles"></g><g id="maskHandles"></g>
+        </svg>
+        <div class="hint">Drag the corners to keystone the surface. Drag the polygon vertices to reshape its mask.</div>
+
+        <label>Precise corner editing</label><div class="corners" id="corners"></div>
         <div class="row"><div><label for="x">X position (%)</label><input id="x" type="number" min="0" max="100" step="0.1"></div>
         <div><label for="y">Y position (%)</label><input id="y" type="number" min="0" max="100" step="0.1"></div></div>
-        <div class="actions"><button id="save">Save corner</button><button id="refresh">Refresh</button></div>
+        <div class="actions"><button class="primary" id="save">Save corner</button><button id="refresh">Refresh</button></div>
       </section>
-      <section class="card"><div class="actions"><button id="blackout">Toggle blackout</button><select id="scene"></select><button id="take">TAKE scene</button></div><div id="message"></div></section>
+      <section class="card">
+        <label for="brightness">Surface brightness <span id="brightnessValue" class="value"></span></label>
+        <input id="brightness" type="range" min="0" max="1" step="0.01">
+        <label for="pattern">Calibration pattern</label><select id="pattern"><option>Off</option><option>Grid</option><option>Checkerboard</option><option>Color Bars</option><option>Surface Outlines</option></select>
+        <div class="actions" style="margin-top:12px"><button class="danger" id="blackout">Blackout</button><button id="surfaceActive">Hide surface</button></div>
+        <label for="scene">Take scene</label><div class="actions"><select id="scene"></select><button class="primary" id="take">TAKE</button></div>
+        <div id="message"></div>
+      </section>
       <script>
         const token=sessionStorage.getItem('promapToken')||new URLSearchParams(location.search).get('token')||'';
         if(token)sessionStorage.setItem('promapToken',token);
         const auth={'Authorization':'Bearer '+token,'Content-Type':'application/json'};
-        let state=null,cornerIndex=0;
-        const surfaceSelect=document.querySelector('#surface'),sceneSelect=document.querySelector('#scene'),message=document.querySelector('#message');
+        let state=null,cornerIndex=0,drag=null,pendingEdit=null,editTimer=null,editInFlight=false,brightnessTimer=null;
+        const surfaceSelect=document.querySelector('#surface'),sceneSelect=document.querySelector('#scene'),message=document.querySelector('#message'),canvas=document.querySelector('#canvas');
+        const outputSelect=document.querySelector('#surfaceOutput');
         const names=['Top left','Top right','Bottom right','Bottom left'];
         function selectedSurface(){return state?.surfaces?.find(s=>s.id===surfaceSelect.value)}
-        function showCorner(){const s=selectedSurface(),p=s?.corners?.[cornerIndex];if(!p)return;document.querySelector('#x').value=(p[0]*100).toFixed(1);document.querySelector('#y').value=(p[1]*100).toFixed(1);document.querySelector('#save').disabled=!!s.locked;document.querySelectorAll('.corners button').forEach((b,i)=>b.classList.toggle('active',i===cornerIndex))}
-        async function refresh(){try{const r=await fetch('/v1/status',{headers:auth});if(!r.ok)throw Error('Status request failed ('+r.status+')');state=await r.json();const old=surfaceSelect.value;surfaceSelect.replaceChildren(...state.surfaces.map(s=>new Option(s.name+(s.locked?' · locked':''),s.id)));if(state.surfaces.some(s=>s.id===old))surfaceSelect.value=old;document.querySelector('#corners').replaceChildren(...names.map((n,i)=>{const b=document.createElement('button');b.textContent=n;b.onclick=()=>{cornerIndex=i;showCorner()};return b}));sceneSelect.replaceChildren(...state.scenes.map(s=>new Option(s.name,s.id)));document.querySelector('#blackout').textContent=state.blackout?'Clear blackout':'Blackout';if(!['x','y'].includes(document.activeElement.id))showCorner();message.textContent='Connected · '+(state.output||'output closed')}catch(e){message.textContent=e.message}}
+        function selectedMaskPath(){const s=selectedSurface();return s?{id:'main',operation:'include',outputPoints:s.outputMaskPoints||[]}:null}
+        function formatPoints(points){return (points||[]).map(p=>(p[0]*1000)+','+(p[1]*562.5)).join(' ')}
+        function makeHandle(kind,index,point,path){const c=document.createElementNS('http://www.w3.org/2000/svg','circle');c.setAttribute('cx',point[0]*1000);c.setAttribute('cy',point[1]*562.5);c.setAttribute('r',kind==='corner'?13:11);c.setAttribute('class','handle '+kind+(path?.operation==='exclude'?' exclude':path?.operation==='intersect'?' intersect':''));c.dataset.kind=kind;c.dataset.index=index;if(path)c.dataset.path=path.id;return c}
+        function renderCanvas(){const s=selectedSurface();if(!s)return;document.querySelector('#outline').setAttribute('points',formatPoints(s.corners));const path=selectedMaskPath();document.querySelector('#mask').setAttribute('points',formatPoints(path?.outputPoints));document.querySelector('#mask').setAttribute('class','mask');document.querySelector('#cornerHandles').replaceChildren(...(s.corners||[]).map((p,i)=>makeHandle('corner',i,p)));document.querySelector('#maskHandles').replaceChildren(...(path?.outputPoints||[]).map((p,i)=>makeHandle('mask',i,p,path)));document.querySelector('#save').disabled=!!s.locked||!!s.mappingLocked;outputSelect.value=s.outputID||state.outputs.find(o=>o.id==='00000000-0000-0000-0000-000000000001')?.id||state.outputs[0]?.id||'';outputSelect.disabled=!!s.locked||!!s.mappingLocked;if(document.activeElement.id!=='brightness'){document.querySelector('#brightness').value=s.intensity??1;document.querySelector('#brightnessValue').textContent=Math.round((s.intensity??1)*100)+'%'}document.querySelector('#surfaceActive').textContent=s.visible?'Hide surface':'Show surface';document.querySelector('#pattern').value=state.calibrationPattern||'Off';showCorner()}
+        function showCorner(){const s=selectedSurface(),p=s?.corners?.[cornerIndex];if(!p)return;if(!['x','y'].includes(document.activeElement.id)){document.querySelector('#x').value=(p[0]*100).toFixed(1);document.querySelector('#y').value=(p[1]*100).toFixed(1)}document.querySelectorAll('.corners button').forEach((b,i)=>b.classList.toggle('active',i===cornerIndex))}
+        async function refresh(){if(drag)return;try{const r=await fetch('/v1/status',{headers:auth});if(!r.ok)throw Error('Status request failed ('+r.status+')');state=await r.json();const oldSurface=surfaceSelect.value;surfaceSelect.replaceChildren(...state.surfaces.map(s=>new Option(s.name+(s.locked?' · locked':''),s.id)));if(state.surfaces.some(s=>s.id===oldSurface))surfaceSelect.value=oldSurface;outputSelect.replaceChildren(...state.outputs.map(o=>new Option(o.name+(o.open?' · open':''),o.id)));document.querySelector('#corners').replaceChildren(...names.map((n,i)=>{const b=document.createElement('button');b.textContent=n;b.onclick=()=>{cornerIndex=i;showCorner()};return b}));sceneSelect.replaceChildren(...state.scenes.map(s=>new Option(s.name,s.id)));document.querySelector('#blackout').textContent=state.blackout?'Clear blackout':'Blackout';document.querySelector('#pattern').value=state.calibrationPattern||'Off';renderCanvas();message.textContent='Connected · '+(state.output||'output closed')}catch(e){message.textContent=e.message}}
         async function post(path,body={}){const r=await fetch(path,{method:'POST',headers:auth,body:JSON.stringify(body)});if(!r.ok)throw Error('Request failed ('+r.status+')')}
-        surfaceSelect.onchange=showCorner;document.querySelector('#refresh').onclick=refresh;
-        document.querySelector('#save').onclick=async()=>{const s=selectedSurface();if(!s)return;const x=Number(document.querySelector('#x').value)/100,y=Number(document.querySelector('#y').value)/100;try{await post('/v1/surface/'+s.id+'/corner/'+cornerIndex,{x,y});await refresh();const p=selectedSurface()?.corners?.[cornerIndex];message.textContent=p&&Math.abs(p[0]-x)<0.0001&&Math.abs(p[1]-y)<0.0001?'Corner updated':'Edit rejected; unlock the surface or use a valid convex quad'}catch(e){message.textContent=e.message}};
+        function localPoint(event){const p=canvas.createSVGPoint();p.x=event.clientX;p.y=event.clientY;const t=p.matrixTransform(canvas.getScreenCTM().inverse());return [Math.max(0,Math.min(1,t.x/1000)),Math.max(0,Math.min(1,t.y/562.5))]}
+        function editPath(item){return item.kind==='corner'?'/v1/surface/'+item.surface+'/corner/'+item.index:'/v1/surface/'+item.surface+'/mask/main/point/'+item.index}
+        function queueEdit(item){pendingEdit=item;if(editTimer===null)editTimer=setTimeout(()=>{editTimer=null;flushEdit()},90)}
+        async function flushEdit(){if(editInFlight||!pendingEdit)return;const item=pendingEdit;pendingEdit=null;editInFlight=true;try{await post(editPath(item),{x:item.point[0],y:item.point[1]})}catch(e){message.textContent=e.message}finally{editInFlight=false;if(pendingEdit)flushEdit()}}
+        canvas.addEventListener('pointerdown',event=>{const h=event.target.closest('.handle');const s=selectedSurface();if(!h||!s||s.locked||s.mappingLocked)return;drag={kind:h.dataset.kind,index:Number(h.dataset.index),path:h.dataset.path||'main',surface:s.id};canvas.setPointerCapture(event.pointerId);event.preventDefault()});
+        canvas.addEventListener('pointermove',event=>{if(!drag)return;const p=localPoint(event),s=selectedSurface();if(!s)return;if(drag.kind==='corner'){s.corners[drag.index]=p;queueEdit({kind:'corner',surface:s.id,index:drag.index,point:p})}else{s.outputMaskPoints=s.outputMaskPoints||[];s.outputMaskPoints[drag.index]=p;queueEdit({kind:'mask',surface:s.id,path:'main',index:drag.index,point:p})}renderCanvas()});
+        function finishPointer(){if(!drag)return;drag=null;if(editTimer!==null){clearTimeout(editTimer);editTimer=null}flushEdit();setTimeout(refresh,500)}
+        canvas.addEventListener('pointerup',finishPointer);canvas.addEventListener('pointercancel',finishPointer);
+        surfaceSelect.onchange=()=>{cornerIndex=0;renderCanvas();refresh()};document.querySelector('#refresh').onclick=refresh;
+        outputSelect.onchange=async()=>{const s=selectedSurface();if(!s)return;try{await post('/v1/surface/'+s.id+'/output',{outputID:outputSelect.value});message.textContent='Surface output updated';setTimeout(refresh,250)}catch(e){message.textContent=e.message}};
+        document.querySelector('#save').onclick=async()=>{const s=selectedSurface();if(!s)return;const x=Number(document.querySelector('#x').value)/100,y=Number(document.querySelector('#y').value)/100;try{await post('/v1/surface/'+s.id+'/corner/'+cornerIndex,{x,y});setTimeout(refresh,200);message.textContent='Corner update sent'}catch(e){message.textContent=e.message}};
+        document.querySelector('#brightness').oninput=event=>{const intensity=Number(event.target.value);document.querySelector('#brightnessValue').textContent=Math.round(intensity*100)+'%';clearTimeout(brightnessTimer);brightnessTimer=setTimeout(async()=>{const s=selectedSurface();if(!s)return;try{await post('/v1/surface/'+s.id+'/intensity',{value:intensity})}catch(e){message.textContent=e.message}},120)};
+        document.querySelector('#pattern').onchange=async event=>{try{await post('/v1/calibration/pattern',{value:event.target.value});message.textContent='Calibration pattern updated'}catch(e){message.textContent=e.message}};
         document.querySelector('#blackout').onclick=async()=>{try{await post('/v1/blackout/toggle');await refresh()}catch(e){message.textContent=e.message}};
+        document.querySelector('#surfaceActive').onclick=async()=>{const s=selectedSurface();if(!s)return;try{await post('/v1/surface/'+s.id+'/active',{active:!s.visible});await refresh()}catch(e){message.textContent=e.message}};
         document.querySelector('#take').onclick=async()=>{if(!sceneSelect.value)return;try{await post('/v1/scene/'+sceneSelect.value+'/take');message.textContent='Scene taken';await refresh()}catch(e){message.textContent=e.message}};
         refresh();setInterval(refresh,3000);
       </script>
@@ -428,6 +505,16 @@ final class ExternalControlManager: ObservableObject {
         case "/v1/output/blackout/on": command = .setBlackout(true)
         case "/v1/output/blackout/off": command = .setBlackout(false)
         case "/v1/output/blackout/toggle": command = .toggleBlackout
+        case "/v1/output/freeze/on": command = .setOutputFrozen(true)
+        case "/v1/output/freeze/off": command = .setOutputFrozen(false)
+        case "/v1/output/freeze/toggle": command = .toggleOutputFrozen
+        case "/v1/output/freeze":
+            if let request = try? JSONDecoder().decode(BooleanRequest.self, from: request.body),
+               let frozen = request.frozen ?? request.value {
+                command = .setOutputFrozen(frozen)
+            } else {
+                command = nil
+            }
         case "/v1/output/blackout":
             if let request = try? JSONDecoder().decode(BooleanRequest.self, from: request.body),
                let blackout = request.blackout ?? request.value {
@@ -447,6 +534,14 @@ final class ExternalControlManager: ObservableObject {
                let intensity = request.value ?? request.intensity ?? request.brightness,
                intensity.isFinite, (0...1).contains(intensity) {
                 command = .setOutputIntensity(intensity)
+            } else {
+                command = nil
+            }
+        case "/v1/calibration/pattern":
+            if let request = try? JSONDecoder().decode(CalibrationPatternRequest.self, from: request.body),
+               let rawPattern = request.pattern ?? request.value,
+               let pattern = CalibrationPattern(rawValue: rawPattern) {
+                command = .setCalibrationPattern(pattern)
             } else {
                 command = nil
             }
@@ -493,6 +588,8 @@ final class ExternalControlManager: ObservableObject {
                 if components.count == 4,
                    let surfaceID = UUID(uuidString: String(components[2])) {
                     switch components[3] {
+                    case "output":
+                        command = mappingCommandForPOST(path: path, body: request.body)
                     case "active":
                         if let state = try? JSONDecoder().decode(BooleanRequest.self, from: request.body),
                            let active = state.active ?? state.value {
@@ -529,9 +626,29 @@ final class ExternalControlManager: ObservableObject {
                         cornerIndex: cornerIndex,
                         point: NormalizedPoint(requestPoint.x, requestPoint.y)
                     )
+                } else if components.count == 7, components[3] == "mask", components[5] == "point",
+                          let surfaceID = UUID(uuidString: String(components[2])),
+                          let pointIndex = Int(components[6]), (0..<32).contains(pointIndex),
+                          let requestPoint = try? JSONDecoder().decode(CornerRequest.self, from: request.body),
+                          requestPoint.x.isFinite, requestPoint.y.isFinite,
+                          (0...1).contains(requestPoint.x), (0...1).contains(requestPoint.y) {
+                    let pathComponent = String(components[4])
+                    let pathID: UUID? = pathComponent == "main" ? nil : UUID(uuidString: pathComponent)
+                    if pathComponent == "main" || pathID != nil {
+                        command = .setMaskPoint(
+                            surfaceID: surfaceID,
+                            pathID: pathID,
+                            pointIndex: pointIndex,
+                            outputPoint: NormalizedPoint(requestPoint.x, requestPoint.y)
+                        )
+                    } else {
+                        command = nil
+                    }
                 } else {
                     command = nil
                 }
+            } else if path.hasPrefix("/v1/output/") {
+                command = mappingCommandForPOST(path: path, body: request.body)
             } else {
                 command = nil
             }
@@ -609,6 +726,13 @@ final class ExternalControlManager: ObservableObject {
             case .integer(let value): return .setBlackout(value != 0)
             case .float(let value): return .setBlackout(value != 0)
             case .boolean(let value): return .setBlackout(value)
+            }
+        case "/promap/freeze":
+            guard let argument = arguments.first else { return .toggleOutputFrozen }
+            switch argument {
+            case .integer(let value): return .setOutputFrozen(value != 0)
+            case .float(let value): return .setOutputFrozen(value != 0)
+            case .boolean(let value): return .setOutputFrozen(value)
             }
         case "/promap/cue/next": return .stepCue(1)
         case "/promap/cue/previous": return .stepCue(-1)

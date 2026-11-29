@@ -17,7 +17,12 @@ private enum GeometryAxis {
     case vertical
 }
 
-private enum WorkspaceArea {
+private enum ComposerPanel: String, Hashable {
+    case surfaces
+    case layers
+}
+
+private enum WorkspaceArea: String {
     case live
     case scenes
     case diagnostics
@@ -37,8 +42,13 @@ struct MainWorkspaceView: View {
     @StateObject private var syphonOutputService = SyphonOutputService.shared
     @AppStorage("outputAboveMenuBar") private var outputAboveMenuBar = false
     @AppStorage("outputFrameRate") private var outputFrameRate = 30
-    @AppStorage("previewFrameRate") private var previewFrameRate = 10
-    @AppStorage("previewRenderScale") private var previewRenderScale = 0.5
+    @AppStorage("previewFrameRate") private var previewFrameRate = 5
+    @AppStorage("previewRenderScale") private var previewRenderScale = 0.25
+    @AppStorage("livePreviewQuality") private var livePreviewQuality = "low"
+    @AppStorage("maximumVisibleSurfaces") private var maximumVisibleSurfaces = 2
+    @AppStorage("maximumActiveLayers") private var maximumActiveLayers = 2
+    @AppStorage("visualEffectsEnabled") private var visualEffectsEnabled = false
+    @AppStorage("autosaveIntervalSeconds") private var autosaveIntervalSeconds = 30
     @AppStorage("sceneTransitionDuration") private var sceneTransitionDuration = 0.35
     @AppStorage("sceneTransitionStyle") private var sceneTransitionStyle = SceneTransitionStyle.dissolve.rawValue
     @AppStorage("sceneTransitionCurve") private var sceneTransitionCurve = SceneTransitionCurve.easeInOut.rawValue
@@ -62,18 +72,30 @@ struct MainWorkspaceView: View {
     @AppStorage("preventSleepWhileOutputOpen") private var preventSleepWhileOutputOpen = true
     @AppStorage("mappingLockedForLive") private var mappingLockedForLive = false
     @AppStorage("operatorModeEnabled") private var operatorModeEnabled = false
+    @AppStorage("defaultWorkspaceArea") private var defaultWorkspaceArea = "last"
+    @AppStorage("lastWorkspaceArea") private var lastWorkspaceArea = WorkspaceArea.live.rawValue
+    @AppStorage("workspaceMediaPanelWidth") private var workspaceMediaPanelWidth = 276.0
+    @AppStorage("workspaceLayersPanelWidth") private var workspaceLayersPanelWidth = 310.0
+    @AppStorage("favoriteMediaReferencesEncoded") private var favoriteMediaReferencesEncoded = ""
+    @AppStorage("recentMediaReferencesEncoded") private var recentMediaReferencesEncoded = ""
     @AppStorage("timedCueAdvanceEnabled") private var timedCueAdvanceEnabled = false
     @AppStorage("userEffectPresetsJSON") private var userEffectPresetsJSON = "[]"
     @State private var selectedScreenID: String?
+    @State private var displayTopologyRevision = 0
     @State private var selectedSurfaceID: UUID?
+    @State private var selectedSurfaceIDs = Set<UUID>()
     @State private var mappingPreviewOutputID = ProjectionOutput.mainID
     @State private var selectedMaskPointIndex: Int?
-    @State private var selectedMaskPathID: UUID?
-    @State private var selectedOutputMaskPathID: UUID?
-    @State private var selectedOutputMaskPointIndex: Int?
     @State private var selectedMediaSourceID: UUID?
+    @State private var mediaSearchQuery = ""
+    @State private var showsFavoriteMediaOnly = false
+    @State private var showsRecentMediaOnly = false
     @State private var selectedLayerID: UUID?
+    @State private var collapsedLayerGroups = Set<String>()
+    @State private var draggedLayerID: UUID?
+    @State private var dropTargetLayerID: UUID?
     @State private var selectedWorkspaceArea: WorkspaceArea = .live
+    @State private var selectedComposerPanel: ComposerPanel = .surfaces
     @State private var selectedRecallSceneID: UUID?
     @State private var showsCustomVirtualCanvas = false
     @State private var customVirtualWidth = "1920"
@@ -92,7 +114,6 @@ struct MainWorkspaceView: View {
     @State private var isGeometryExpanded = true
     @State private var isMoveToolEnabled = false
     @State private var isMaskEditingEnabled = false
-    @State private var isMeshEditingEnabled = false
     @State private var isSavingEffectPreset = false
     @State private var effectPresetDraftName = ""
     @State private var pendingEffectPresetEffects: [SurfaceEffect] = []
@@ -100,9 +121,6 @@ struct MainWorkspaceView: View {
     @State private var snapToVertices = false
     @State private var mappingZoom = 1.0
     @State private var keystoneStep = 0.005
-    @State private var maskNudgeStep = 0.001
-    private let autosaveTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
-    private let cueTimer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
 
     init() {
         let mediaLibrary = MediaLibrary()
@@ -123,7 +141,8 @@ struct MainWorkspaceView: View {
     }
 
     private var screens: [ScreenChoice] {
-        NSScreen.screens.compactMap { screen in
+        _ = displayTopologyRevision
+        return NSScreen.screens.compactMap { screen in
             guard screen.frame.width > 1, screen.frame.height > 1 else { return nil }
             let key = NSDeviceDescriptionKey("NSScreenNumber")
             let number = (screen.deviceDescription[key] as? NSNumber)?.stringValue
@@ -137,7 +156,10 @@ struct MainWorkspaceView: View {
         return presets
     }
 
-    var body: some View { housekeepingLifecycle }
+    var body: some View {
+        let _ = displayTopologyRevision
+        housekeepingLifecycle
+    }
 
     private var workspaceContent: some View {
         VStack(spacing: 0) {
@@ -146,13 +168,21 @@ struct MainWorkspaceView: View {
             if selectedWorkspaceArea == .live {
                 HStack(spacing: 0) {
                     mediaPanel
-                        .frame(width: 276)
-                    divider
+                        .frame(width: CGFloat(min(max(workspaceMediaPanelWidth, 220), 360)))
+                    WorkspacePanelDivider(
+                        panelWidth: $workspaceMediaPanelWidth,
+                        widthRange: 220...360,
+                        resizeDirection: 1
+                    )
                     previewPanel
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    divider
+                    WorkspacePanelDivider(
+                        panelWidth: $workspaceLayersPanelWidth,
+                        widthRange: 250...420,
+                        resizeDirection: -1
+                    )
                     layersPanel
-                        .frame(width: 310)
+                        .frame(width: CGFloat(min(max(workspaceLayersPanelWidth, 250), 420)))
                 }
             } else if selectedWorkspaceArea == .scenes {
                 sceneRecallWorkspace
@@ -204,6 +234,16 @@ struct MainWorkspaceView: View {
         .onAppear {
             session.setSourceCatalog(library.sources)
             previewSession.setSourceCatalog(library.sources)
+            session.setPerformanceOptions(
+                maximumVisibleSurfaces: maximumVisibleSurfaces,
+                maximumActiveLayers: maximumActiveLayers,
+                visualEffectsEnabled: visualEffectsEnabled
+            )
+            previewSession.setPerformanceOptions(
+                maximumVisibleSurfaces: maximumVisibleSurfaces,
+                maximumActiveLayers: maximumActiveLayers,
+                visualEffectsEnabled: visualEffectsEnabled
+            )
             output.setOutputAboveMenuBar(outputAboveMenuBar)
             output.setOutputFrameRate(outputFrameRate)
             output.setPreventSleepWhileOutputOpen(preventSleepWhileOutputOpen)
@@ -226,10 +266,18 @@ struct MainWorkspaceView: View {
                 selectedScreenID = screens.dropFirst().first?.id ?? screens.first?.id
             }
             if selectedSurfaceID == nil {
-                selectedSurfaceID = session.surfaces.first?.id
+                selectSurface(session.surfaces.first?.id)
             }
             if operatorModeEnabled {
                 selectedWorkspaceArea = .scenes
+            } else {
+                switch defaultWorkspaceArea {
+                case "live": selectedWorkspaceArea = .live
+                case "scenes": selectedWorkspaceArea = .scenes
+                case "diagnostics": selectedWorkspaceArea = .diagnostics
+                default:
+                    selectedWorkspaceArea = WorkspaceArea(rawValue: lastWorkspaceArea) ?? .live
+                }
             }
             if !checkedStartupBehavior {
                 checkedStartupBehavior = true
@@ -237,19 +285,32 @@ struct MainWorkspaceView: View {
             }
             if !checkedAutosave {
                 checkedAutosave = true
-                offerAutosaveRecovery()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    offerAutosaveRecovery()
+                }
             }
         }
     }
 
     private var outputLifecycle: some View {
         startupLifecycle
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            displayTopologyRevision &+= 1
+            let currentScreens = screens
+            if let selectedScreenID, !currentScreens.contains(where: { $0.id == selectedScreenID }) {
+                self.selectedScreenID = currentScreens.dropFirst().first?.id ?? currentScreens.first?.id
+            }
+            output.reconcilePhysicalOutputs(with: currentScreens.map(\.screen))
+        }
         .onChange(of: outputAboveMenuBar) { enabled in
             output.setOutputAboveMenuBar(enabled)
         }
         .onChange(of: outputFrameRate) { rate in
             output.setOutputFrameRate(rate)
         }
+        .onChange(of: maximumVisibleSurfaces) { _ in applyRenderPerformanceOptions() }
+        .onChange(of: maximumActiveLayers) { _ in applyRenderPerformanceOptions() }
+        .onChange(of: visualEffectsEnabled) { _ in applyRenderPerformanceOptions() }
         .onChange(of: masterOutputIntensity) { intensity in
             session.setOutputIntensity(intensity)
             previewSession.setOutputIntensity(intensity)
@@ -277,6 +338,9 @@ struct MainWorkspaceView: View {
         }
         .onChange(of: operatorModeEnabled) { enabled in
             if enabled { selectedWorkspaceArea = .scenes }
+        }
+        .onChange(of: selectedWorkspaceArea) { area in
+            if !operatorModeEnabled { lastWorkspaceArea = area.rawValue }
         }
         .onChange(of: masterAudioVolume) { volume in
             library.setMasterAudioVolume(volume)
@@ -353,30 +417,41 @@ struct MainWorkspaceView: View {
 
     private var mappingLifecycle: some View {
         commandLifecycle
-        .onChange(of: selectedSurfaceID) { _ in
+        .onChange(of: selectedSurfaceID) { surfaceID in
+            if let surfaceID, !selectedSurfaceIDs.contains(surfaceID) {
+                selectedSurfaceIDs = [surfaceID]
+            } else if surfaceID == nil {
+                selectedSurfaceIDs.removeAll()
+            }
             selectedMaskPointIndex = nil
-            selectedMaskPathID = nil
-            selectedOutputMaskPathID = nil
-            selectedOutputMaskPointIndex = nil
             if let surface = selectedSurface {
                 mappingPreviewOutputID = surface.outputID ?? ProjectionOutput.mainID
             }
         }
         .onChange(of: selectedSurface?.outputID) { outputID in
             mappingPreviewOutputID = outputID ?? ProjectionOutput.mainID
-        }
-        .onChange(of: mappingPreviewOutputID) { outputID in
-            let pathStillExists = session.outputs
-                .first(where: { $0.id == outputID })?
-                .exclusionPaths?
-                .contains(where: { $0.id == selectedOutputMaskPathID }) ?? false
-            if !pathStillExists {
-                selectedOutputMaskPathID = nil
-                selectedOutputMaskPointIndex = nil
+            if selectedSurfaceIDs.contains(where: { id in
+                guard let surface = session.surfaces.first(where: { $0.id == id }) else { return false }
+                return (surface.outputID ?? ProjectionOutput.mainID) != (outputID ?? ProjectionOutput.mainID)
+            }), let selectedSurfaceID {
+                selectedSurfaceIDs = [selectedSurfaceID]
             }
         }
-        .onChange(of: selectedMaskPathID) { _ in selectedMaskPointIndex = nil }
-        .onChange(of: selectedOutputMaskPathID) { _ in selectedOutputMaskPointIndex = nil }
+        .onAppear {
+            mappingPreviewOutputID = selectedSurface?.outputID ?? ProjectionOutput.mainID
+        }
+        .onChange(of: session.outputs.map(\.id)) { outputIDs in
+            guard !outputIDs.contains(mappingPreviewOutputID) else { return }
+            mappingPreviewOutputID = selectedSurface?.outputID ?? ProjectionOutput.mainID
+        }
+        .onChange(of: session.surfaces.map(\.id)) { surfaceIDs in
+            selectedSurfaceIDs.formIntersection(Set(surfaceIDs))
+            if let selectedSurfaceID, surfaceIDs.contains(selectedSurfaceID) {
+                if selectedSurfaceIDs.isEmpty { selectedSurfaceIDs = [selectedSurfaceID] }
+            } else {
+                selectSurface(surfaceIDs.first)
+            }
+        }
     }
 
     private var housekeepingLifecycle: some View {
@@ -387,8 +462,25 @@ struct MainWorkspaceView: View {
         .onReceive(session.objectWillChange.debounce(for: .seconds(2), scheduler: RunLoop.main)) { _ in
             saveAutosave()
         }
-        .onReceive(autosaveTimer) { _ in saveAutosave() }
-        .onReceive(cueTimer) { _ in advanceTimedCueIfNeeded() }
+        .task(id: autosaveIntervalSeconds) {
+            let interval = min(max(autosaveIntervalSeconds, 15), 300)
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled else { break }
+                saveAutosave()
+            }
+        }
+        .task(id: timedCuePollingEnabled) {
+            guard timedCuePollingEnabled else { return }
+            while !Task.isCancelled {
+                advanceTimedCueIfNeeded()
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
         .onDisappear {
             saveAutosave()
             externalControl.stop()
@@ -417,8 +509,7 @@ struct MainWorkspaceView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .tint(session.isBlackout ? .orange : nil)
-            .keyboardShortcut("b", modifiers: [.command, .option])
-            .help("Emergency blackout (⌥⌘B)")
+            .help("Emergency blackout. Configure its shortcut in ProMap Settings → Safety.")
             Button {
                 output.setOutputFrozen(!output.isOutputFrozen)
             } label: {
@@ -428,8 +519,7 @@ struct MainWorkspaceView: View {
             .controlSize(.small)
             .tint(output.isOutputFrozen ? .orange : nil)
             .disabled(output.openOutputIDs.isEmpty)
-            .keyboardShortcut("f", modifiers: [.command, .option])
-            .help(output.isOutputFrozen ? "Unfreeze projector outputs (⌥⌘F)" : "Freeze the displayed projector frame (⌥⌘F)")
+            .help(output.isOutputFrozen ? "Unfreeze projector outputs. Configure its shortcut in ProMap Settings → Safety." : "Freeze the displayed projector frame. Configure its shortcut in ProMap Settings → Safety.")
             Text(workspaceTagline)
                 .font(.system(size: 8, weight: .semibold, design: .monospaced))
                 .tracking(0.5)
@@ -510,6 +600,13 @@ struct MainWorkspaceView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                Button { updateSelectedScene() } label: {
+                    Label("Update Selected", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(selectedRecallScene == nil)
+                .help("Overwrite the selected scene with the current Program, including its masks, keystone and intensity")
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -559,10 +656,10 @@ struct MainWorkspaceView: View {
                         sceneDetails(scene)
                     } else {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Scenes save media selection and playback state, mask visibility, brightness and effect settings.")
+                            Text("Scenes save media and layer state, mask shapes, keystone, playback, brightness and effects.")
                                 .font(.system(size: 12))
                                 .foregroundColor(Palette.secondaryText)
-                            Text("Calibrated mapping geometry stays with the show so scene changes cannot move the projection surfaces.")
+                            Text("Capture a scene after mapping edits, then use Update Selected to replace an existing scene with the current Program.")
                                 .font(.system(size: 10))
                                 .foregroundColor(Palette.tertiaryText)
                         }
@@ -607,8 +704,8 @@ struct MainWorkspaceView: View {
             syphonService: syphonService,
             syphonOutputService: syphonOutputService,
             outputFrameRate: outputFrameRate,
-            previewFrameRate: previewFrameRate,
-            previewRenderScale: previewRenderScale
+            previewFrameRate: livePreviewEnabled ? effectivePreviewFrameRate : 0,
+            previewRenderScale: effectivePreviewRenderScale
         )
     }
 
@@ -665,6 +762,10 @@ struct MainWorkspaceView: View {
                 stageSceneForPreview(scene)
             }
             Button("Take Scene") { takeScene(scene) }
+            Button("Update from Program") {
+                selectedRecallSceneID = scene.id
+                updateSelectedScene(scene.id)
+            }
             Divider()
             Button("Move Cue Up") { session.moveScene(scene.id, by: -1) }
                 .disabled(number == 1)
@@ -699,6 +800,13 @@ struct MainWorkspaceView: View {
                             sceneNameDraft = session.scenes.first(where: { $0.id == scene.id })?.name ?? scene.name
                         }
                     }
+
+                    Button { updateSelectedScene() } label: {
+                        Label("Update from Program", systemImage: "arrow.triangle.2.circlepath")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Save the current Program state into this cue while keeping its name, notes and timing")
 
                     VStack(alignment: .leading, spacing: 7) {
                         Text("CUE TIMING")
@@ -811,17 +919,67 @@ struct MainWorkspaceView: View {
                     .foregroundColor(Palette.tertiaryText)
                     .lineLimit(1)
             }
-            MetalCanvas(
-                renderer: renderer,
-                session: session,
-                preferredFramesPerSecond: previewFrameRate,
-                previewScale: previewRenderScale
-            )
+            livePreviewCanvas(session: session)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .background(Color.black)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Palette.border, lineWidth: 1))
         }
+    }
+
+    @ViewBuilder
+    private func livePreviewCanvas(
+        session: RenderSession,
+        outputID: UUID = ProjectionOutput.mainID
+    ) -> some View {
+        if livePreviewEnabled {
+            MetalCanvas(
+                renderer: renderer,
+                session: session,
+                outputID: outputID,
+                preferredFramesPerSecond: effectivePreviewFrameRate,
+                previewScale: effectivePreviewRenderScale
+            )
+        } else {
+            Color.black.overlay {
+                Label("Live preview is off", systemImage: "eye.slash")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Palette.secondaryText)
+            }
+        }
+    }
+
+    private var livePreviewEnabled: Bool { livePreviewQuality != "off" }
+
+    private var effectivePreviewFrameRate: Int {
+        switch livePreviewQuality {
+        case "low": 5
+        case "balanced": 10
+        case "high": 15
+        default: max(previewFrameRate, 1)
+        }
+    }
+
+    private var effectivePreviewRenderScale: Double {
+        switch livePreviewQuality {
+        case "low": 0.25
+        case "balanced": 0.5
+        case "high": 0.75
+        default: min(max(previewRenderScale, 0.25), 1)
+        }
+    }
+
+    private func applyRenderPerformanceOptions() {
+        session.setPerformanceOptions(
+            maximumVisibleSurfaces: maximumVisibleSurfaces,
+            maximumActiveLayers: maximumActiveLayers,
+            visualEffectsEnabled: visualEffectsEnabled
+        )
+        previewSession.setPerformanceOptions(
+            maximumVisibleSurfaces: maximumVisibleSurfaces,
+            maximumActiveLayers: maximumActiveLayers,
+            visualEffectsEnabled: visualEffectsEnabled
+        )
     }
 
     private func sceneMediaName(_ reference: String) -> String {
@@ -836,6 +994,16 @@ struct MainWorkspaceView: View {
         let scene = session.captureScene(named: newSceneName)
         selectedRecallSceneID = scene.id
         newSceneName = "Scene \(session.scenes.count + 1)"
+    }
+
+    private func updateSelectedScene(_ sceneID: UUID? = nil) {
+        guard let targetID = sceneID ?? selectedRecallScene?.id,
+              let updated = session.updateSceneFromCurrentState(targetID) else { return }
+        selectedRecallSceneID = updated.id
+        sceneNameDraft = updated.name
+        if previewSceneID == updated.id {
+            previewSession.stageScene(updated, sources: library.sources)
+        }
     }
 
     private func stepSceneCue(_ direction: Int) {
@@ -872,6 +1040,9 @@ struct MainWorkspaceView: View {
         transitionStyle: SceneTransitionStyle?,
         duration: TimeInterval?
     ) {
+        if let outputIntensity = scene.outputIntensity {
+            masterOutputIntensity = outputIntensity
+        }
         session.recallScene(
             scene,
             sources: library.sources,
@@ -897,6 +1068,14 @@ struct MainWorkspaceView: View {
               !session.scenes.isEmpty,
               let currentIndex = session.scenes.firstIndex(where: { $0.id == currentSceneID }) else { return }
         takeScene(session.scenes[(currentIndex + 1) % session.scenes.count])
+    }
+
+    private var timedCuePollingEnabled: Bool {
+        guard timedCueAdvanceEnabled,
+              previewSceneID == nil,
+              let currentSceneID = session.currentSceneID,
+              let currentScene = session.scenes.first(where: { $0.id == currentSceneID }) else { return false }
+        return (currentScene.autoAdvanceAfter ?? 0) > 0
     }
 
     private func deleteScene(_ scene: ScenePreset) {
@@ -1149,7 +1328,7 @@ struct MainWorkspaceView: View {
             Menu {
                 ForEach(session.surfaces) { surface in
                     Button {
-                        selectedSurfaceID = surface.id
+                        selectSurface(surface.id)
                     } label: {
                         if surface.id == selectedSurface?.id {
                             Label(surface.name, systemImage: "checkmark")
@@ -1189,6 +1368,55 @@ struct MainWorkspaceView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
 
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(Palette.secondaryText)
+                TextField("Search media", text: $mediaSearchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 10))
+                    .accessibilityLabel("Search media clips")
+                if !mediaSearchQuery.isEmpty {
+                    Button { mediaSearchQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(Palette.secondaryText)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear search")
+                }
+                Button {
+                    showsFavoriteMediaOnly.toggle()
+                    if showsFavoriteMediaOnly { showsRecentMediaOnly = false }
+                } label: {
+                    Image(systemName: showsFavoriteMediaOnly ? "star.fill" : "star")
+                        .foregroundColor(showsFavoriteMediaOnly ? Palette.orange : Palette.secondaryText)
+                        .frame(width: 22, height: 22)
+                        .background(Palette.control)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help(showsFavoriteMediaOnly ? "Show all media" : "Show favourites")
+                .accessibilityLabel(showsFavoriteMediaOnly ? "Show all media" : "Show favourites only")
+                Button {
+                    showsRecentMediaOnly.toggle()
+                    if showsRecentMediaOnly { showsFavoriteMediaOnly = false }
+                } label: {
+                    Image(systemName: "clock")
+                        .foregroundColor(showsRecentMediaOnly ? Palette.accentSoft : Palette.secondaryText)
+                        .frame(width: 22, height: 22)
+                        .background(Palette.control)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help(showsRecentMediaOnly ? "Show all media" : "Show recently used clips")
+                .accessibilityLabel(showsRecentMediaOnly ? "Show all media" : "Show recent clips")
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(Palette.background)
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+
             if let importMessage = library.importMessage {
                 Text(importMessage)
                     .font(.system(size: 10))
@@ -1216,23 +1444,51 @@ struct MainWorkspaceView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        ForEach(library.sources) { source in
-                            MediaClipCell(
-                                source: source,
-                                isSelected: selectedMediaSourceID == source.id,
-                                isAssigned: selectedSurface?.sourcePath == source.reference
-                                    || session.layers.contains { $0.id == selectedLayerID && $0.source.reference == source.reference },
-                                onAssign: { assignClipToCurrentTarget(source) },
-                                onTogglePlayback: source.togglePlayback,
-                                onAddLayer: { selectedLayerID = session.addLayer(source: source) },
-                                onRemove: { library.remove(source) },
-                                onEditGenerator: { editGenerator(source, configuration: $0) }
-                            )
+                if visibleMediaSources.isEmpty {
+                    VStack(spacing: 7) {
+                        Image(systemName: showsFavoriteMediaOnly ? "star" : (showsRecentMediaOnly ? "clock" : "magnifyingglass"))
+                            .foregroundColor(Palette.secondaryText)
+                        Text(showsFavoriteMediaOnly
+                             ? "No favourite clips yet"
+                             : (showsRecentMediaOnly ? "No recently used clips yet" : "No clips match this search"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(Palette.secondaryText)
+                        if showsFavoriteMediaOnly {
+                            Text("Mark a clip with the star to keep it here.")
+                                .font(.system(size: 8))
+                                .foregroundColor(Palette.tertiaryText)
+                                .multilineTextAlignment(.center)
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(12)
+                } else {
+                    ScrollView {
+                        let favoriteReferences = favoriteMediaReferences
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            ForEach(visibleMediaSources) { source in
+                                MediaClipCell(
+                                    source: source,
+                                    isSelected: selectedMediaSourceID == source.id,
+                                    isAssigned: selectedSurface?.sourcePath == source.reference
+                                        || session.layers.contains { $0.id == selectedLayerID && $0.source.reference == source.reference },
+                                    isFavorite: favoriteReferences.contains(source.reference),
+                                    canAddLayer: activeLayerCount < maximumActiveLayers,
+                                    onAssign: { assignClipToCurrentTarget(source) },
+                                    onTogglePlayback: source.togglePlayback,
+                                    onToggleFavorite: { toggleFavorite(source) },
+                                    onAddLayer: {
+                                        recordRecentlyUsed(source)
+                                        selectedLayerID = session.addLayer(source: source)
+                                        selectedComposerPanel = .layers
+                                    },
+                                    onRemove: { library.remove(source) },
+                                    onEditGenerator: { editGenerator(source, configuration: $0) }
+                                )
+                            }
+                        }
+                        .padding(12)
+                    }
                 }
             }
 
@@ -1244,10 +1500,7 @@ struct MainWorkspaceView: View {
     private var previewPanel: some View {
         VStack(spacing: 0) {
             HStack {
-                panelTitle(
-                    previewSceneID == nil ? "MAPPING PREVIEW" : "SCENE PREVIEW",
-                    detail: previewSceneID == nil ? "DRAG CORNERS AND MASK POINTS" : "STAGED · PROGRAM OUTPUT IS UNAFFECTED"
-                )
+                panelTitle("MAPPING PREVIEW", detail: "PROGRAM · DRAG CORNERS AND MASK POINTS")
                 Spacer()
                 Menu {
                     ForEach(CalibrationPattern.allCases) { pattern in
@@ -1286,9 +1539,6 @@ struct MainWorkspaceView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 15)
 
-            if let stagedScene {
-                previewTakeBar(stagedScene)
-            }
             mappingToolbar
 
             GeometryReader { geometry in
@@ -1300,13 +1550,7 @@ struct MainWorkspaceView: View {
                     ZStack {
                         Palette.background
                         ZStack {
-                            MetalCanvas(
-                                renderer: renderer,
-                                session: canvasSession,
-                                outputID: mappingPreviewOutputID,
-                                preferredFramesPerSecond: previewFrameRate,
-                                previewScale: previewRenderScale
-                            )
+                            livePreviewCanvas(session: canvasSession, outputID: mappingPreviewOutputID)
                                 .frame(width: canvasWidth, height: canvasHeight)
                                 .background(Color.black)
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -1315,46 +1559,33 @@ struct MainWorkspaceView: View {
                                         .stroke(Palette.border, lineWidth: 1)
                                 }
 
-                            if previewSceneID == nil, let surface = selectedSurface {
+                            if let surface = selectedSurface,
+                               (surface.outputID ?? ProjectionOutput.mainID) == mappingPreviewOutputID {
                                 MappingEditorOverlay(
                                     surface: surfaceForMaskEditing(surface),
                                     isMoveToolEnabled: isMoveToolEnabled,
+                                    canMoveSelection: canTransformSelectedSurfaces,
                                     isMaskEditingEnabled: isMaskEditingEnabled,
-                                    isMeshEditingEnabled: isMeshEditingEnabled,
                                     showsGrid: snapMappingPoints,
                                     snapToVertices: snapToVertices,
                                     snapTargets: session.surfaces
                                         .filter { $0.id != surface.id }
                                         .flatMap(\.corners),
                                     selectedMaskPointIndex: $selectedMaskPointIndex,
-                                    outputMaskPath: selectedOutputMaskPath(for: surface),
-                                    isOutputMaskEditingEnabled: selectedOutputMaskPathID != nil,
-                                    selectedOutputMaskPointIndex: $selectedOutputMaskPointIndex,
                                     onBeginGeometryEdit: { session.beginGeometryEdit() },
                                     onEndGeometryEdit: { session.endGeometryEdit() },
                                     onCorner: { index, point in session.updateCorner(index, to: point, on: surface.id) },
                                     onEdgeMove: { index, point in session.moveSurfaceEdge(index, to: point, on: surface.id) },
-                                    onMeshControlPoint: { index, point in session.updateMeshControlPoint(index, to: point, on: surface.id) },
                                     onMaskPoint: { index, point in updateSelectedMaskPoint(index, to: point, on: surface) },
-                                    onMove: { dx, dy in session.translateSurface(surface.id, dx: dx, dy: dy) },
+                                    onMove: moveSelectedSurfaces,
                                     onInsertMaskPoint: { edgeIndex in
-                                        let previousCount = maskPoints(for: surface).count
+                                        let previousCount = surface.maskPoints.count
                                         insertSelectedMaskPoint(after: edgeIndex, on: surface)
                                         selectedMaskPointIndex = edgeIndex == previousCount - 1 ? previousCount : edgeIndex + 1
                                     },
                                     onRemoveMaskPoint: { index in
                                         removeSelectedMaskPoint(at: index, on: surface)
                                         selectedMaskPointIndex = nil
-                                    },
-                                    onOutputMaskPoint: { index, point in updateOutputMaskPoint(index, to: point, on: surface) },
-                                    onInsertOutputMaskPoint: { edgeIndex in
-                                        let pointCount = selectedOutputMaskPath(for: surface)?.points.count ?? 0
-                                        insertOutputMaskPoint(after: edgeIndex, on: surface)
-                                        selectedOutputMaskPointIndex = edgeIndex == pointCount - 1 ? pointCount : edgeIndex + 1
-                                    },
-                                    onRemoveOutputMaskPoint: { index in
-                                        removeOutputMaskPoint(at: index, on: surface)
-                                        selectedOutputMaskPointIndex = nil
                                     }
                                 )
                                 .frame(width: canvasWidth, height: canvasHeight)
@@ -1364,6 +1595,15 @@ struct MainWorkspaceView: View {
                                 Text("Add a projection surface")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundColor(Palette.secondaryText)
+                                    .allowsHitTesting(false)
+                            } else if let surface = selectedSurface,
+                                      (surface.outputID ?? ProjectionOutput.mainID) != mappingPreviewOutputID {
+                                Text("Selected surface is assigned to \(session.outputs.first(where: { $0.id == (surface.outputID ?? ProjectionOutput.mainID) })?.name ?? "another output"). Choose it in Preview Output to edit its mapping.")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(Palette.secondaryText)
+                                    .padding(10)
+                                    .background(Palette.background.opacity(0.82))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
                                     .allowsHitTesting(false)
                         } else if canvasSession.layers.isEmpty && !hasAssignedSurfaceContent && canvasSession.calibrationPattern == .off {
                                 Text("Choose a clip in the library, or add it to a layer track.")
@@ -1393,7 +1633,7 @@ struct MainWorkspaceView: View {
 
             HStack(spacing: 8) {
                 Image(systemName: "info.circle")
-                Text("\(canvasSession.surfaces.count) surface\(canvasSession.surfaces.count == 1 ? "" : "s") · \(canvasSession.layers.count) media layer\(canvasSession.layers.count == 1 ? "" : "s") · geometry is resolution independent")
+                Text("Render limit: \(maximumVisibleSurfaces) surfaces · \(maximumActiveLayers) active layers per output · adjust in Settings > Performance")
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
@@ -1412,7 +1652,6 @@ struct MainWorkspaceView: View {
                 isMoveToolEnabled.toggle()
                 if isMoveToolEnabled {
                     isMaskEditingEnabled = false
-                    isMeshEditingEnabled = false
                 }
             } label: {
                 Label("Move", systemImage: "hand.draw")
@@ -1425,7 +1664,6 @@ struct MainWorkspaceView: View {
                 isMaskEditingEnabled.toggle()
                 if isMaskEditingEnabled {
                     isMoveToolEnabled = false
-                    isMeshEditingEnabled = false
                 }
             } label: {
                 Label("Mask", systemImage: "point.3.connected.trianglepath.dotted")
@@ -1433,20 +1671,6 @@ struct MainWorkspaceView: View {
             .buttonStyle(.bordered)
             .tint(isMaskEditingEnabled ? Palette.accent : Palette.secondaryText)
             .help("Show and edit mask vertices; click + on an edge to insert a point")
-
-            Button {
-                isMeshEditingEnabled.toggle()
-                if isMeshEditingEnabled {
-                    isMoveToolEnabled = false
-                    isMaskEditingEnabled = false
-                }
-            } label: {
-                Label("Mesh", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
-            }
-            .buttonStyle(.bordered)
-            .tint(isMeshEditingEnabled ? Palette.accent : Palette.secondaryText)
-            .disabled(selectedSurface?.meshWarp == nil)
-            .help("Show and edit the selected surface's mesh control points")
 
             Button(action: session.undoGeometry) {
                 Image(systemName: "arrow.uturn.backward")
@@ -1485,7 +1709,7 @@ struct MainWorkspaceView: View {
             }
             .pickerStyle(.menu)
             .frame(width: 132)
-            .help("Choose the output canvas shown in the mapping editor")
+            .help("Choose the same output canvas used by the selected surface")
 
             Spacer(minLength: 4)
 
@@ -1540,8 +1764,7 @@ struct MainWorkspaceView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
-            .keyboardShortcut(.return, modifiers: .command)
-            .help("Take this preview to the live output")
+            .help("Take this preview to the live output. Configure its shortcut in ProMap Settings → Safety.")
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 6)
@@ -1620,12 +1843,7 @@ struct MainWorkspaceView: View {
                     .foregroundColor(Palette.tertiaryText)
                     .lineLimit(1)
             }
-            MetalCanvas(
-                renderer: renderer,
-                session: session,
-                preferredFramesPerSecond: previewFrameRate,
-                previewScale: previewRenderScale
-            )
+            livePreviewCanvas(session: session)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .background(Color.black)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -1636,26 +1854,89 @@ struct MainWorkspaceView: View {
         .overlay(alignment: .bottom) { dividerLine }
     }
 
+    private var layerGroupNames: [String] {
+        Array(Set(session.layers.compactMap(\.groupName)))
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    private var layerDisplaySections: [LayerDisplaySection] {
+        var sections: [LayerDisplaySection] = []
+        for (index, layer) in session.layers.enumerated().reversed() {
+            let entry = LayerDisplayEntry(index: index, layer: layer)
+            if let groupName = layer.groupName,
+               let lastSectionIndex = sections.indices.last,
+               sections[lastSectionIndex].groupName == groupName {
+                sections[lastSectionIndex].entries.append(entry)
+            } else {
+                sections.append(LayerDisplaySection(groupName: layer.groupName, entries: [entry]))
+            }
+        }
+        return sections
+    }
+
+    private func createLayerGroup(for layerID: UUID) {
+        var suffix = 1
+        while layerGroupNames.contains("Group \(suffix)") { suffix += 1 }
+        let alert = NSAlert()
+        alert.messageText = "Create Layer Group"
+        alert.informativeText = "Give this track a group name. Other tracks can be added from their Group menu."
+        let nameField = NSTextField(string: "Group \(suffix)")
+        nameField.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
+        alert.accessoryView = nameField
+        alert.addButton(withTitle: "Create Group")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        session.setLayerGroup(nameField.stringValue, for: layerID)
+        selectedLayerID = layerID
+    }
+
+    private func renameLayerGroup(named currentName: String) {
+        guard !currentName.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename Layer Group"
+        let nameField = NSTextField(string: currentName)
+        nameField.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
+        alert.accessoryView = nameField
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let newName = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        session.renameLayerGroup(currentName, to: newName)
+        if collapsedLayerGroups.remove(currentName) != nil, !newName.isEmpty {
+            collapsedLayerGroups.insert(newName)
+        }
+    }
+
     private var layersPanel: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                panelTitle("COMPOSITION GRID", detail: "SOURCE CLIPS × LAYER TRACKS")
+                panelTitle(
+                    selectedComposerPanel == .surfaces ? "MAP SURFACES" : "COMPOSITION GRID",
+                    detail: selectedComposerPanel == .surfaces
+                        ? "OUTPUT GEOMETRY + MASKS"
+                        : "SOURCE CLIPS × LAYER TRACKS"
+                )
                 Spacer()
-                Menu {
-                    Section("Add Layer from Clip") {
-                        ForEach(library.sources) { source in
-                            Button(source.title) {
-                                selectedLayerID = session.addLayer(source: source)
+                if selectedComposerPanel == .layers {
+                    Menu {
+                        Section("Add Layer from Clip") {
+                            ForEach(library.sources) { source in
+                                Button(source.title) {
+                                    selectedLayerID = session.addLayer(source: source)
+                                    selectedComposerPanel = .layers
+                                }
                             }
                         }
+                    } label: {
+                        Label("Layer +", systemImage: "plus")
+                            .font(.system(size: 9, weight: .semibold))
                     }
-                } label: {
-                    Label("Layer +", systemImage: "plus")
-                        .font(.system(size: 9, weight: .semibold))
+                    .menuStyle(.borderlessButton)
+                    .disabled(library.sources.isEmpty || session.isMappingLocked || activeLayerCount >= maximumActiveLayers)
+                    .help(activeLayerCount >= maximumActiveLayers
+                        ? "Layer limit reached. Raise Maximum active layers in Settings > Performance to add another."
+                        : "Add a layer track with a clip slot row")
                 }
-                .menuStyle(.borderlessButton)
-                .disabled(library.sources.isEmpty || session.isMappingLocked)
-                .help("Add a layer track with a clip slot row")
                 Button(action: session.toggleBlackout) {
                     Image(systemName: session.isBlackout ? "lightbulb.slash.fill" : "lightbulb")
                         .font(.system(size: 12, weight: .semibold))
@@ -1670,57 +1951,154 @@ struct MainWorkspaceView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 15)
 
+            Picker("Output workspace", selection: $selectedComposerPanel) {
+                Text("Surfaces · \(session.surfaces.count)").tag(ComposerPanel.surfaces)
+                Text("Layers · \(activeLayerCount)/\(maximumActiveLayers)").tag(ComposerPanel.layers)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+
             programMonitor
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    surfaceControls
+                    if selectedComposerPanel == .surfaces {
+                        surfaceControls
+                    }
 
-                    VStack(alignment: .leading, spacing: 9) {
-                        HStack {
-                            Text("LAYER TRACKS")
-                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Palette.secondaryText)
-                            Spacer()
-                            Text("TOP IS FRONT · CLICK A SLOT TO LOAD IT")
-                                .font(.system(size: 8, weight: .medium, design: .monospaced))
-                                .foregroundColor(Palette.tertiaryText)
-                        }
-                        if session.layers.isEmpty {
-                            Text("Add media from the library")
-                                .font(.system(size: 10))
-                                .foregroundColor(Palette.tertiaryText)
-                                .padding(.vertical, 5)
-                        } else {
-                            ForEach(Array(session.layers.enumerated().reversed()), id: \.element.id) { index, layer in
-                                LayerRow(
-                                    layer: layer,
-                                    source: layer.source,
-                                    availableSources: library.sources,
-                                    number: session.layers.count - index,
-                                    isSelected: selectedLayerID == layer.id,
-                                    onSelect: { selectedLayerID = layer.id },
-                                    onToggle: { session.setEnabled(!$0, for: layer.id) },
-                                    onSolo: { session.setSolo(!$0, for: layer.id) },
-                                    onMove: { session.moveLayer(layer.id, by: $0) },
-                                    canMoveUp: index < session.layers.count - 1
-                                        && !layer.isLocked
-                                        && !session.layers[index + 1].isLocked,
-                                    canMoveDown: index > 0
-                                        && !layer.isLocked
-                                        && !session.layers[index - 1].isLocked,
-                                    onRename: { session.renameLayer(layer.id, to: $0) },
-                                    onDuplicate: { session.duplicateLayer(layer.id) },
-                                    onToggleLock: { session.setLayerLocked(!$0, for: layer.id) },
-                                    onContentTransform: { session.setContentTransform($0, for: layer.id) },
-                                    onOpacity: { session.setOpacity($0, for: layer.id) },
-                                    onRemove: { session.removeLayer(layer) },
-                                    onSelectSource: { session.setLayerSource($0, for: layer.id) },
-                                    onEffectStack: { session.setEffectStack($0, for: layer.id) },
-                                    userEffectPresets: userEffectPresets,
-                                    onSaveEffectPreset: beginSavingEffectPreset,
-                                    onDeleteEffectPreset: deleteUserEffectPreset
-                                )
+                    if selectedComposerPanel == .layers {
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack {
+                                Text("LAYER TRACKS")
+                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Palette.secondaryText)
+                                Spacer()
+                                Text("\(activeLayerCount) ACTIVE · TOP \(maximumActiveLayers) RENDERED")
+                                    .font(.system(size: 8, weight: .medium, design: .monospaced))
+                                    .foregroundColor(Palette.tertiaryText)
+                            }
+                            if activeLayerCount >= maximumActiveLayers {
+                                Text("Layer limit reached · raise Maximum active layers in Settings > Performance to add more.")
+                                    .font(.system(size: 8, weight: .medium))
+                                    .foregroundColor(Palette.tertiaryText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if session.layers.isEmpty {
+                                Text("Add a clip with Layer +, or use the layer button on a clip in the library.")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(Palette.tertiaryText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.vertical, 7)
+                            } else {
+                                ForEach(layerDisplaySections) { section in
+                                    if let groupName = section.groupName {
+                                        Button {
+                                            if collapsedLayerGroups.contains(groupName) {
+                                                collapsedLayerGroups.remove(groupName)
+                                            } else {
+                                                collapsedLayerGroups.insert(groupName)
+                                            }
+                                        } label: {
+                                            HStack(spacing: 7) {
+                                                Image(systemName: collapsedLayerGroups.contains(groupName) ? "chevron.right" : "chevron.down")
+                                                    .font(.system(size: 8, weight: .bold))
+                                                Image(systemName: "folder.fill")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .foregroundColor(Palette.accentSoft)
+                                                Text(groupName.uppercased())
+                                                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                Text("\(section.entries.count) TRACKS")
+                                                    .font(.system(size: 7, weight: .medium, design: .monospaced))
+                                                    .foregroundColor(Palette.tertiaryText)
+                                            }
+                                            .foregroundColor(Palette.secondaryText)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 6)
+                                            .background(Palette.control.opacity(0.5))
+                                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Collapse or expand this layer group")
+                                    }
+                                    if section.groupName == nil || !collapsedLayerGroups.contains(section.groupName!) {
+                                        ForEach(section.entries) { entry in
+                                            let index = entry.index
+                                            let layer = entry.layer
+                                            LayerRow(
+                                                layer: layer,
+                                                source: layer.source,
+                                                availableSources: library.sources,
+                                                availableGroups: layerGroupNames,
+                                                number: session.layers.count - index,
+                                                isSelected: selectedLayerID == layer.id,
+                                                onSelect: {
+                                                    selectedLayerID = layer.id
+                                                    selectedComposerPanel = .layers
+                                                },
+                                                onToggle: { session.setEnabled(!$0, for: layer.id) },
+                                                onSolo: { session.setSolo(!$0, for: layer.id) },
+                                                onMove: { session.moveLayer(layer.id, by: $0) },
+                                                canMoveUp: index < session.layers.count - 1
+                                                    && !layer.isLocked
+                                                    && !session.layers[index + 1].isLocked,
+                                                canMoveDown: index > 0
+                                                    && !layer.isLocked
+                                                    && !session.layers[index - 1].isLocked,
+                                                onRename: { session.renameLayer(layer.id, to: $0) },
+                                                onDuplicate: { session.duplicateLayer(layer.id) },
+                                                onToggleLock: { session.setLayerLocked(!$0, for: layer.id) },
+                                                onContentTransform: { session.setContentTransform($0, for: layer.id) },
+                                                onOpacity: { session.setOpacity($0, for: layer.id) },
+                                                onRemove: { session.removeLayer(layer) },
+                                                onSelectSource: { session.setLayerSource($0, for: layer.id) },
+                                                onEffectStack: { session.setEffectStack($0, for: layer.id) },
+                                                onSetGroup: { session.setLayerGroup($0, for: layer.id) },
+                                                onCreateGroup: { createLayerGroup(for: layer.id) },
+                                                onRenameGroup: { renameLayerGroup(named: layer.groupName ?? "") },
+                                                userEffectPresets: userEffectPresets,
+                                                onSaveEffectPreset: beginSavingEffectPreset,
+                                                onDeleteEffectPreset: deleteUserEffectPreset
+                                            )
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 8)
+                                                    .stroke(
+                                                        dropTargetLayerID == layer.id ? Palette.accentSoft : Color.clear,
+                                                        lineWidth: 1.5
+                                                    )
+                                                    .allowsHitTesting(false)
+                                            }
+                                            .onDrag {
+                                                draggedLayerID = layer.id
+                                                selectedLayerID = layer.id
+                                                selectedComposerPanel = .layers
+                                                return NSItemProvider(object: layer.id.uuidString as NSString)
+                                            }
+                                            .onDrop(
+                                                of: [UTType.text],
+                                                isTargeted: Binding(
+                                                    get: { dropTargetLayerID == layer.id },
+                                                    set: { isTargeted in
+                                                        if isTargeted {
+                                                            dropTargetLayerID = layer.id
+                                                        } else if dropTargetLayerID == layer.id {
+                                                            dropTargetLayerID = nil
+                                                        }
+                                                    }
+                                                )
+                                            ) { _ in
+                                                guard let draggedLayerID else { return false }
+                                                session.moveLayer(draggedLayerID, above: layer.id)
+                                                self.draggedLayerID = nil
+                                                dropTargetLayerID = nil
+                                                return true
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1784,12 +2162,185 @@ struct MainWorkspaceView: View {
         .background(Palette.panel)
     }
 
+    private var activeLayerCount: Int {
+        session.layers.filter(\.isEnabled).count
+    }
+
+    private var selectedOutputVisibleSurfaceCount: Int {
+        session.surfaces.filter {
+            ($0.outputID ?? ProjectionOutput.mainID) == mappingPreviewOutputID
+                && $0.isVisible
+                && !$0.isBlackout
+                && $0.hasUsableGeometry
+        }.count
+    }
+
     private var selectedSurface: ProjectionSurface? {
         session.surfaces.first(where: { $0.id == selectedSurfaceID }) ?? session.surfaces.first
     }
 
+    private var selectedSurfaces: [ProjectionSurface] {
+        guard let primary = selectedSurface else { return [] }
+        let selectedIDs = selectedSurfaceIDs.isEmpty ? Set([primary.id]) : selectedSurfaceIDs
+        let outputID = primary.outputID ?? ProjectionOutput.mainID
+        return session.surfaces.filter {
+            selectedIDs.contains($0.id) && ($0.outputID ?? ProjectionOutput.mainID) == outputID
+        }
+    }
+
+    private var canTransformSelectedSurfaces: Bool {
+        !session.isMappingLocked
+            && !selectedSurfaces.isEmpty
+            && selectedSurfaces.allSatisfy { !$0.isLocked }
+    }
+
+    private func selectSurface(_ surfaceID: UUID?, extendingSelection: Bool = false) {
+        selectedComposerPanel = .surfaces
+        guard let surfaceID,
+              let surface = session.surfaces.first(where: { $0.id == surfaceID }) else {
+            selectedSurfaceIDs.removeAll()
+            selectedSurfaceID = nil
+            return
+        }
+        let outputID = surface.outputID ?? ProjectionOutput.mainID
+        let canExtend = extendingSelection
+            && selectedSurface.map { ($0.outputID ?? ProjectionOutput.mainID) == outputID } == true
+
+        guard canExtend else {
+            selectedSurfaceIDs = [surfaceID]
+            selectedSurfaceID = surfaceID
+            return
+        }
+
+        if selectedSurfaceIDs.contains(surfaceID) {
+            guard selectedSurfaceIDs.count > 1 else { return }
+            selectedSurfaceIDs.remove(surfaceID)
+            if selectedSurfaceID == surfaceID {
+                selectedSurfaceID = session.surfaces.first(where: { selectedSurfaceIDs.contains($0.id) })?.id
+            }
+        } else {
+            selectedSurfaceIDs.insert(surfaceID)
+            selectedSurfaceID = surfaceID
+        }
+    }
+
+    private func moveSelectedSurfaces(dx: Double, dy: Double) {
+        let targets = selectedSurfaces
+        guard canTransformSelectedSurfaces,
+              dx.isFinite, dy.isFinite else { return }
+        let geometryPoints = targets.flatMap(\.corners)
+        guard !geometryPoints.isEmpty else { return }
+        let minX = geometryPoints.map(\.x).min() ?? 0
+        let maxX = geometryPoints.map(\.x).max() ?? 1
+        let minY = geometryPoints.map(\.y).min() ?? 0
+        let maxY = geometryPoints.map(\.y).max() ?? 1
+        let boundedDX = min(max(dx, -minX), 1 - maxX)
+        let boundedDY = min(max(dy, -minY), 1 - maxY)
+        guard abs(boundedDX) > 0.0000001 || abs(boundedDY) > 0.0000001 else { return }
+        for surface in targets {
+            session.translateSurface(surface.id, dx: boundedDX, dy: boundedDY)
+        }
+    }
+
+    private func scaleSelectedSurfaces(byX scaleX: Double, y scaleY: Double) {
+        guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0 else { return }
+        transformSelectedSurfaceCorners { point, center in
+            NormalizedPoint(center.x + (point.x - center.x) * scaleX, center.y + (point.y - center.y) * scaleY)
+        }
+    }
+
+    private func rotateSelectedSurfaces(by degrees: Double) {
+        guard degrees.isFinite, abs(degrees) > 0.0001 else { return }
+        let radians = degrees * .pi / 180
+        let cosine = cos(radians)
+        let sine = sin(radians)
+        transformSelectedSurfaceCorners { point, center in
+            let x = point.x - center.x
+            let y = point.y - center.y
+            return NormalizedPoint(center.x + x * cosine - y * sine, center.y + x * sine + y * cosine)
+        }
+    }
+
+    private func transformSelectedSurfaceCorners(
+        _ transform: (NormalizedPoint, NormalizedPoint) -> NormalizedPoint
+    ) {
+        let targets = selectedSurfaces
+        guard targets.count > 1, canTransformSelectedSurfaces else { return }
+        let geometryPoints = targets.flatMap(\.corners)
+        guard let minX = geometryPoints.map(\.x).min(), let maxX = geometryPoints.map(\.x).max(),
+              let minY = geometryPoints.map(\.y).min(), let maxY = geometryPoints.map(\.y).max() else { return }
+        let center = NormalizedPoint((minX + maxX) * 0.5, (minY + maxY) * 0.5)
+        let transformedGeometry = geometryPoints.map { transform($0, center) }
+        let transformedMinX = transformedGeometry.map(\.x).min() ?? 0
+        let transformedMaxX = transformedGeometry.map(\.x).max() ?? 1
+        let transformedMinY = transformedGeometry.map(\.y).min() ?? 0
+        let transformedMaxY = transformedGeometry.map(\.y).max() ?? 1
+        let offsetX = transformedMinX < 0 ? -transformedMinX : (transformedMaxX > 1 ? 1 - transformedMaxX : 0)
+        let offsetY = transformedMinY < 0 ? -transformedMinY : (transformedMaxY > 1 ? 1 - transformedMaxY : 0)
+
+        session.beginGeometryEdit()
+        for surface in targets {
+            let corners = surface.corners.map { point -> NormalizedPoint in
+                let adjusted = transform(point, center)
+                return NormalizedPoint(adjusted.x + offsetX, adjusted.y + offsetY)
+            }
+            session.setSurfaceCorners(corners, on: surface.id)
+        }
+        session.endGeometryEdit()
+    }
+
+    private var favoriteMediaReferences: Set<String> {
+        guard let data = Data(base64Encoded: favoriteMediaReferencesEncoded),
+              let references = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return Set(references)
+    }
+
+    private var recentMediaReferences: [String] {
+        guard let data = Data(base64Encoded: recentMediaReferencesEncoded),
+              let references = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return references
+    }
+
+    private var visibleMediaSources: [MediaSource] {
+        let favorites = favoriteMediaReferences
+        let recents = recentMediaReferences
+        let query = mediaSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchingSources = library.sources.filter { source in
+            let matchesFavoriteFilter = !showsFavoriteMediaOnly || favorites.contains(source.reference)
+            let matchesRecentFilter = !showsRecentMediaOnly || recents.contains(source.reference)
+            guard matchesFavoriteFilter && matchesRecentFilter else { return false }
+            guard !query.isEmpty else { return true }
+            let searchableText = [source.title, source.fileExtension, String(describing: source.kind), source.liveInputMetadata]
+                .joined(separator: " ")
+            return searchableText.localizedCaseInsensitiveContains(query)
+        }
+        guard showsRecentMediaOnly else { return matchingSources }
+        let positionByReference = Dictionary(uniqueKeysWithValues: recents.enumerated().map { ($1, $0) })
+        return matchingSources
+            .sorted { (positionByReference[$0.reference] ?? Int.max) < (positionByReference[$1.reference] ?? Int.max) }
+            .prefix(24)
+            .map { $0 }
+    }
+
+    private func recordRecentlyUsed(_ source: MediaSource) {
+        var references = recentMediaReferences
+        references.removeAll { $0 == source.reference }
+        references.insert(source.reference, at: 0)
+        guard let data = try? JSONEncoder().encode(Array(references.prefix(30))) else { return }
+        recentMediaReferencesEncoded = data.base64EncodedString()
+    }
+
+    private func toggleFavorite(_ source: MediaSource) {
+        var references = favoriteMediaReferences
+        if !references.insert(source.reference).inserted {
+            references.remove(source.reference)
+        }
+        guard let data = try? JSONEncoder().encode(references.sorted()) else { return }
+        favoriteMediaReferencesEncoded = data.base64EncodedString()
+    }
+
     private var canvasSession: RenderSession {
-        previewSceneID == nil ? session : previewSession
+        session
     }
 
     private var stagedScene: ScenePreset? {
@@ -1799,7 +2350,9 @@ struct MainWorkspaceView: View {
 
     private func assign(_ source: MediaSource, to surface: ProjectionSurface?) {
         selectedMediaSourceID = source.id
+        recordRecentlyUsed(source)
         guard let surface else { return }
+        selectedComposerPanel = .surfaces
         session.setSourceCatalog(library.sources)
         let path = source.reference
         session.setSurfaceSource(path, usesLayerStack: false, on: surface.id)
@@ -1810,9 +2363,12 @@ struct MainWorkspaceView: View {
 
     private func assignClipToCurrentTarget(_ source: MediaSource) {
         selectedMediaSourceID = source.id
-        if let selectedLayerID,
+        if selectedComposerPanel == .layers,
+           let selectedLayerID,
            let layer = session.layers.first(where: { $0.id == selectedLayerID }),
            !layer.isLocked {
+            selectedComposerPanel = .layers
+            recordRecentlyUsed(source)
             session.setLayerSource(source, for: selectedLayerID)
             if source.kind == .video && !source.isPlaying { source.togglePlayback() }
             return
@@ -1864,8 +2420,10 @@ struct MainWorkspaceView: View {
             let isBlackedOut = session?.isBlackout ?? false
             let status: [String: Any] = [
                 "blackout": isBlackedOut,
+                "frozen": output?.isOutputFrozen ?? false,
                 "active": outputOpen && !isBlackedOut,
                 "intensity": session?.outputIntensity ?? 1,
+                "calibrationPattern": session?.calibrationPattern.rawValue ?? CalibrationPattern.off.rawValue,
                 "outputOpen": outputOpen,
                 "output": output?.activeOutputTitle ?? "",
                 "outputs": session?.outputs.map { item in
@@ -1884,6 +2442,7 @@ struct MainWorkspaceView: View {
                         "id": surface.id.uuidString,
                         "name": surface.name,
                         "locked": surface.isLocked,
+                        "mappingLocked": session?.isMappingLocked ?? false,
                         "active": surface.isVisible && !surface.isBlackout,
                         "visible": surface.isVisible,
                         "blackout": surface.isBlackout,
@@ -1892,7 +2451,11 @@ struct MainWorkspaceView: View {
                         "usesLayerStack": surface.usesLayerStack,
                         "outputID": targetOutputID.uuidString,
                         "output": targetOutputName,
-                        "corners": surface.corners.map { [$0.x, $0.y] }
+                        "corners": surface.corners.map { [$0.x, $0.y] },
+                        "maskPoints": surface.maskPoints.map { [$0.x, $0.y] },
+                        "outputMaskPoints": surface.maskPoints.compactMap {
+                            ProjectiveTransform.sourceToOutput($0, corners: surface.corners).map { [$0.x, $0.y] }
+                        }
                     ] as [String: Any]
                 } ?? []
             ]
@@ -1925,6 +2488,10 @@ struct MainWorkspaceView: View {
             session.setBlackout(!active)
         case .setOutputIntensity(let intensity):
             masterOutputIntensity = intensity
+        case .setOutputFrozen(let frozen):
+            output.setOutputFrozen(frozen)
+        case .toggleOutputFrozen:
+            output.setOutputFrozen(!output.isOutputFrozen)
         case .setSurfaceActive(let surfaceID, let active):
             session.setSurfaceActive(active, on: surfaceID)
         case .setSurfaceBlackout(let surfaceID, let blackout):
@@ -1953,6 +2520,18 @@ struct MainWorkspaceView: View {
             takeScene(scene)
         case .setCorner(let surfaceID, let cornerIndex, let point):
             session.updateCorner(cornerIndex, to: point, on: surfaceID)
+        case .setMaskPoint(let surfaceID, let pathID, let pointIndex, let outputPoint):
+            guard let surface = session.surfaces.first(where: { $0.id == surfaceID }),
+                  let sourcePoint = ProjectiveTransform.outputToSource(outputPoint, corners: surface.corners) else { return }
+            if let pathID {
+                session.updateMaskPathPoint(pathID, pointIndex: pointIndex, to: sourcePoint, on: surfaceID)
+            } else {
+                session.updateMaskPoint(pointIndex, to: sourcePoint, on: surfaceID)
+            }
+        case .assignSurfaceToOutput(let surfaceID, let outputID):
+            session.assignSurface(surfaceID, to: outputID)
+        case .setCalibrationPattern(let pattern):
+            session.setCalibrationPattern(pattern)
         }
     }
 
@@ -1983,15 +2562,15 @@ struct MainWorkspaceView: View {
     private var surfaceControls: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("MASK OUTPUTS")
+                Text(selectedSurfaceIDs.count > 1
+                    ? "SURFACES · \(selectedSurfaceIDs.count) SELECTED"
+                    : "SURFACES · \(selectedOutputVisibleSurfaceCount)/\(maximumVisibleSurfaces) ON OUTPUT")
                     .font(.system(size: 9, weight: .semibold, design: .monospaced))
                     .foregroundColor(Palette.secondaryText)
                 Spacer()
                 Menu {
-                    Button("Quadrilateral") { addSurface(ProjectionSurface(name: "Quadrilateral")) }
-                    Button("Triangle") { addSurface(.triangle()) }
-                    Button("Circle") { addSurface(.circle()) }
-                    Button("Ellipse") { addSurface(.ellipse()) }
+                    Button("Add Surface") { addSurface(ProjectionSurface(name: "Surface")) }
+                        .disabled(selectedOutputVisibleSurfaceCount >= maximumVisibleSurfaces)
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 10, weight: .bold))
@@ -2000,20 +2579,27 @@ struct MainWorkspaceView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 .menuStyle(.borderlessButton)
-                .help("Add projection surface")
+                .disabled(selectedOutputVisibleSurfaceCount >= maximumVisibleSurfaces)
+                .help(selectedOutputVisibleSurfaceCount >= maximumVisibleSurfaces
+                    ? "Surface limit reached for this output. Raise Maximum visible surfaces in Settings > Performance."
+                    : "Add a projection surface to the selected output")
             }
 
             ForEach(session.surfaces) { surface in
                 Button {
-                    selectedSurfaceID = surface.id
+                    selectSurface(surface.id, extendingSelection: NSEvent.modifierFlags.contains(.shift))
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 7) {
-                            Image(systemName: surface.maskKind == .cross ? "plus" : "rectangle.dashed")
+                            Image(systemName: surface.maskKind == .polygon ? "plus" : "rectangle.dashed")
                                 .foregroundColor(surface.id == selectedSurface?.id ? Palette.accentSoft : Palette.secondaryText)
                             Text(surface.name)
                                 .lineLimit(1)
                             Spacer(minLength: 0)
+                            if selectedSurfaceIDs.contains(surface.id) {
+                                Image(systemName: surface.id == selectedSurfaceID ? "checkmark.circle.fill" : "checkmark.circle")
+                                    .foregroundColor(surface.id == selectedSurfaceID ? Palette.accentSoft : Palette.primaryText)
+                            }
                             if surface.isLocked { Image(systemName: "lock.fill") }
                             if surface.isBlackout { Image(systemName: "lightbulb.slash.fill").foregroundColor(Palette.orange) }
                         }
@@ -2027,21 +2613,85 @@ struct MainWorkspaceView: View {
                         .foregroundColor(Palette.tertiaryText)
                     }
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(surface.id == selectedSurface?.id ? Palette.primaryText : Palette.secondaryText)
+                    .foregroundColor(selectedSurfaceIDs.contains(surface.id) ? Palette.primaryText : Palette.secondaryText)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 7)
-                    .background(surface.id == selectedSurface?.id ? Palette.control : Palette.raised)
+                    .background(
+                        surface.id == selectedSurfaceID
+                            ? Palette.control
+                            : (selectedSurfaceIDs.contains(surface.id) ? Palette.accentSoft.opacity(0.14) : Palette.raised)
+                    )
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(selectedSurfaceIDs.contains(surface.id) ? Palette.accentSoft.opacity(0.55) : .clear, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .help("Select \(surface.name). Shift-click to add or remove it from the same-output geometry selection.")
                 .contextMenu {
                     Button(surface.isVisible ? "Hide Surface" : "Show Surface") { mutate(surface) { $0.isVisible.toggle() } }
                     Button(surface.isBlackout ? "Enable Surface" : "Black Out Surface") { mutate(surface) { $0.isBlackout.toggle() } }
                     Button("Delete Surface", role: .destructive) {
                         session.removeSurface(surface.id)
-                        selectedSurfaceID = session.surfaces.first(where: { $0.id != surface.id })?.id
+                        if selectedSurfaceIDs.count > 1, selectedSurfaceID != surface.id {
+                            selectedSurfaceIDs.remove(surface.id)
+                        } else {
+                            selectSurface(session.surfaces.first(where: { $0.id != surface.id })?.id)
+                        }
                     }
                 }
+            }
+
+            if selectedSurfaceIDs.count > 1 {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("GROUP GEOMETRY")
+                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .foregroundColor(Palette.secondaryText)
+                        Spacer()
+                        Button("All on Output") {
+                            let outputID = selectedSurface?.outputID ?? ProjectionOutput.mainID
+                            selectedSurfaceIDs = Set(session.surfaces.compactMap { surface in
+                                (surface.outputID ?? ProjectionOutput.mainID) == outputID ? surface.id : nil
+                            })
+                        }
+                        .font(.system(size: 8, weight: .medium))
+                        .buttonStyle(.plain)
+                        .help("Select every surface assigned to this output")
+                        Button("Clear") { selectSurface(selectedSurfaceID) }
+                            .font(.system(size: 8, weight: .medium))
+                            .buttonStyle(.plain)
+                    }
+                    HStack(spacing: 5) {
+                        geometryActionButton("minus", help: "Scale selected surfaces down 1% around the group center") {
+                            scaleSelectedSurfaces(byX: 0.99, y: 0.99)
+                        }
+                        .disabled(!canTransformSelectedSurfaces)
+                        geometryActionButton("plus", help: "Scale selected surfaces up 1% around the group center") {
+                            scaleSelectedSurfaces(byX: 1.01, y: 1.01)
+                        }
+                        .disabled(!canTransformSelectedSurfaces)
+                        geometryActionButton("rotate.left", help: "Rotate selected surfaces counterclockwise 1° around the group center") {
+                            rotateSelectedSurfaces(by: -1)
+                        }
+                        .disabled(!canTransformSelectedSurfaces)
+                        geometryActionButton("rotate.right", help: "Rotate selected surfaces clockwise 1° around the group center") {
+                            rotateSelectedSurfaces(by: 1)
+                        }
+                        .disabled(!canTransformSelectedSurfaces)
+                        Spacer(minLength: 0)
+                    }
+                    Text(canTransformSelectedSurfaces
+                         ? "Drag the active surface in Move mode to translate this group."
+                         : "Unlock every selected surface to transform the group.")
+                        .font(.system(size: 7))
+                        .foregroundColor(Palette.tertiaryText)
+                }
+                .padding(8)
+                .background(Palette.raised)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
             if let surface = selectedSurface {
@@ -2110,10 +2760,7 @@ struct MainWorkspaceView: View {
                         }
                     }
                 )) {
-                    if surface.maskKind == .cross {
-                        Text("Existing custom mask").tag(SurfaceMaskKind.cross)
-                    }
-                    ForEach(SurfaceMaskKind.allCases.filter { $0 != .cross }) { kind in
+                    ForEach(SurfaceMaskKind.allCases) { kind in
                         Text(kind.rawValue).tag(kind)
                     }
                 }
@@ -2123,29 +2770,10 @@ struct MainWorkspaceView: View {
                 HStack(spacing: 6) {
                     Button(surface.isVisible ? "Visible" : "Hidden") { mutate(surface) { $0.isVisible.toggle() } }
                     Button(surface.isBlackout ? "Blackout On" : "Blackout Off") { mutate(surface) { $0.isBlackout.toggle() } }
-                    Button("Invert Mask") { mutate(surface) { $0.isMaskInverted.toggle() } }
                 }
                 .font(.system(size: 8, weight: .medium))
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
-
-                HStack(spacing: 7) {
-                    Text("MASK EDGE FEATHER")
-                        .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                        .foregroundColor(Palette.secondaryText)
-                        .frame(width: 92, alignment: .leading)
-                    Slider(value: Binding(
-                        get: { surface.maskFeather ?? 0 },
-                        set: { value in mutate(surface) { $0.maskFeather = value } }
-                    ), in: 0...0.05)
-                    .controlSize(.mini)
-                    .tint(Palette.accent)
-                    Text(String(format: "%.1f%%", (surface.maskFeather ?? 0) * 100))
-                        .font(.system(size: 8, weight: .medium, design: .monospaced))
-                        .foregroundColor(Palette.secondaryText)
-                        .frame(width: 35, alignment: .trailing)
-                }
-                .help("Soften the polygon mask edge by up to 5% of the source size")
 
                 surfaceSlider(title: "BRIGHTNESS", value: surface.brightness, disabled: false) { target, value in
                     mutate(target) { $0.brightness = value }
@@ -2291,15 +2919,14 @@ struct MainWorkspaceView: View {
                 }
 
                 HStack {
-                    Text("MASK VERTICES · \(maskPoints(for: surface).count)")
+                    Text("POLYGON · \(surface.maskPoints.count) POINTS")
                         .font(.system(size: 8, weight: .semibold, design: .monospaced))
                         .foregroundColor(Palette.secondaryText)
                     Spacer()
-                    Button(isMaskEditingEnabled ? "Done" : "Edit Vertices") {
+                    Button(isMaskEditingEnabled ? "Done" : "Edit Mask") {
                         isMaskEditingEnabled.toggle()
                         if isMaskEditingEnabled {
                             isMoveToolEnabled = false
-                            isMeshEditingEnabled = false
                         }
                         if !isMaskEditingEnabled { selectedMaskPointIndex = nil }
                     }
@@ -2307,8 +2934,20 @@ struct MainWorkspaceView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
+                HStack(spacing: 6) {
+                    Button("Reset Shape") {
+                        selectedMaskPointIndex = nil
+                        mutate(surface) {
+                            $0.maskKind = .rectangle
+                            $0.maskPoints = ProjectionSurface.rectanglePoints
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isMappingGeometryLocked(surface))
+                    .help("Reset this mask to a rectangle")
+                }
                 if isMaskEditingEnabled {
-                    Text("Drag a numbered point · click + on an edge to add · right-click a point to remove")
+                    Text("Drag points on the canvas · use + on an edge to add points · right-click a point to remove it. Keystone corners stay independently adjustable.")
                         .font(.system(size: 7))
                         .foregroundColor(Palette.tertiaryText)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2316,14 +2955,18 @@ struct MainWorkspaceView: View {
 
                 HStack(spacing: 6) {
                     Button {
-                        selectedSurfaceID = session.duplicateSurface(surface.id)
+                        selectSurface(session.duplicateSurface(surface.id))
                     } label: {
                         Label("Duplicate", systemImage: "plus.square.on.square")
                     }
                     .font(.system(size: 9))
                     Button("Delete Surface", role: .destructive) {
                         session.removeSurface(surface.id)
-                        selectedSurfaceID = session.surfaces.first(where: { $0.id != surface.id })?.id
+                        if selectedSurfaceID == surface.id {
+                            selectSurface(session.surfaces.first(where: { $0.id != surface.id })?.id)
+                        } else {
+                            selectedSurfaceIDs.remove(surface.id)
+                        }
                     }
                     .font(.system(size: 9))
                     .disabled(session.surfaces.count <= 1)
@@ -2334,14 +2977,13 @@ struct MainWorkspaceView: View {
     }
 
     private func geometryInspector(_ surface: ProjectionSurface) -> some View {
-        let activeMaskPoints = maskPoints(for: surface)
-        return VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Button {
                     isGeometryExpanded.toggle()
                 } label: {
                     HStack(spacing: 5) {
-                        Text("OUTPUT GEOMETRY")
+                        Text("KEYSTONE")
                             .font(.system(size: 8, weight: .semibold, design: .monospaced))
                             .foregroundColor(Palette.secondaryText)
                         Image(systemName: isGeometryExpanded ? "chevron.up" : "chevron.down")
@@ -2351,43 +2993,14 @@ struct MainWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 Spacer()
-                Button("Reset All") { session.resetGeometry(on: surface.id) }
+                Button("Reset") { session.resetGeometry(on: surface.id) }
                     .font(.system(size: 8, weight: .medium))
                     .buttonStyle(.plain)
                     .disabled(isMappingGeometryLocked(surface))
-                    .help("Reset all four corners to the full output canvas")
+                    .help("Reset the four corners to the full output canvas")
             }
 
             if isGeometryExpanded {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 5) {
-                        Text("INPUT SELECTION")
-                            .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                            .foregroundColor(Palette.secondaryText)
-                        Spacer(minLength: 0)
-                        Button("Reset") {
-                            session.updateContentTransform(on: surface.id) { $0 = .identity }
-                        }
-                        .font(.system(size: 7, weight: .medium))
-                        .buttonStyle(.plain)
-                        .disabled(isMappingGeometryLocked(surface))
-                    }
-                    Text("Adjust the source inside the calibrated surface.")
-                        .font(.system(size: 7))
-                        .foregroundColor(Palette.tertiaryText)
-                    contentTransformSlider("ZOOM X", surface: surface, keyPath: \.zoomX, range: 0.25...4, format: "%.2f×")
-                    contentTransformSlider("ZOOM Y", surface: surface, keyPath: \.zoomY, range: 0.25...4, format: "%.2f×")
-                    contentTransformSlider("POSITION X", surface: surface, keyPath: \.offsetX, range: -0.5...0.5, format: "%+.2f")
-                    contentTransformSlider("POSITION Y", surface: surface, keyPath: \.offsetY, range: -0.5...0.5, format: "%+.2f")
-                    contentTransformSlider("ROTATION", surface: surface, keyPath: \.rotationDegrees, range: -180...180, format: "%.0f°")
-                    HStack(spacing: 12) {
-                        contentTransformToggle("Flip H", surface: surface, keyPath: \.isFlippedHorizontally)
-                        contentTransformToggle("Flip V", surface: surface, keyPath: \.isFlippedVertically)
-                        Spacer(minLength: 0)
-                    }
-                }
-                .padding(.bottom, 4)
-
                 HStack(spacing: 6) {
                     Text("OUTPUT")
                         .font(.system(size: 7, weight: .semibold, design: .monospaced))
@@ -2406,181 +3019,11 @@ struct MainWorkspaceView: View {
                     .disabled(isMappingGeometryLocked(surface))
                     Spacer(minLength: 0)
                 }
-                if let outputConfig = session.outputs.first(where: { $0.id == (surface.outputID ?? ProjectionOutput.mainID) }) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("EDGE BLEND · WIDTH OF OUTPUT")
-                            .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                            .foregroundColor(Palette.tertiaryText)
-                        outputBlendSlider("LEFT", output: outputConfig, keyPath: \.blendLeft)
-                        outputBlendSlider("RIGHT", output: outputConfig, keyPath: \.blendRight)
-                        outputBlendSlider("TOP", output: outputConfig, keyPath: \.blendTop)
-                        outputBlendSlider("BOTTOM", output: outputConfig, keyPath: \.blendBottom)
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 4) {
-                            Text("GLOBAL OUTPUT EXCLUSIONS")
-                                .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Palette.secondaryText)
-                            Spacer(minLength: 0)
-                            Menu {
-                                Button("Add Polygon Exclusion") { addOutputExclusion(outputConfig, circular: false) }
-                                Button("Add Circular Exclusion") { addOutputExclusion(outputConfig, circular: true) }
-                            } label: {
-                                Label("Add", systemImage: "plus")
-                                    .font(.system(size: 7, weight: .medium))
-                            }
-                            .menuStyle(.borderlessButton)
-                            .disabled((outputConfig.exclusionPaths?.count ?? 0) >= 8)
-                        }
-                        if (outputConfig.exclusionPaths ?? []).isEmpty {
-                            Text("Hide fixed objects after all surfaces are warped.")
-                                .font(.system(size: 7))
-                                .foregroundColor(Palette.tertiaryText)
-                        } else {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 4) {
-                                    ForEach(outputConfig.exclusionPaths ?? []) { path in
-                                        Button(path.name) { selectOutputMaskPath(path.id, on: outputConfig.id) }
-                                            .tint(selectedOutputMaskPathID == path.id ? Palette.accent : Palette.secondaryText)
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.mini)
-                                    }
-                                }
-                            }
-                            outputMaskFeatherSlider(outputConfig)
-                            if let path = outputConfig.exclusionPaths?.first(where: { $0.id == selectedOutputMaskPathID }) {
-                                HStack(spacing: 4) {
-                                    Text("EDITING \(path.name.uppercased())")
-                                        .font(.system(size: 7, weight: .medium, design: .monospaced))
-                                        .foregroundColor(Palette.accentSoft)
-                                    Spacer(minLength: 0)
-                                    Button(role: .destructive) {
-                                        session.updateOutputMaskConfiguration(outputConfig.id) { output in
-                                            output.exclusionPaths?.removeAll { $0.id == path.id }
-                                        }
-                                        selectedOutputMaskPathID = nil
-                                    } label: {
-                                        Image(systemName: "trash")
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Delete this output exclusion")
-                                }
-                                Text("Drag a pink point, tap + on an edge to add one, or right-click a point to remove it.")
-                                    .font(.system(size: 8))
-                                    .foregroundColor(Palette.tertiaryText)
-                            }
-                        }
-                    }
-                }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        Text("MASK PATHS")
-                            .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                            .foregroundColor(Palette.secondaryText)
-                        Spacer(minLength: 0)
-                        Menu {
-                            Button("Add Region") { addMaskPath(on: surface, operation: .include) }
-                                .disabled(isMappingGeometryLocked(surface) || (surface.additionalMaskPaths?.count ?? 0) >= 7)
-                            Button("Add Hole / Cutout") { addMaskPath(on: surface, operation: .exclude) }
-                                .disabled(isMappingGeometryLocked(surface) || (surface.additionalMaskPaths?.count ?? 0) >= 7)
-                        } label: {
-                            Label("Add Path", systemImage: "plus")
-                                .font(.system(size: 7, weight: .medium))
-                        }
-                        .menuStyle(.borderlessButton)
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            Button("Main") { selectMaskPath(nil) }
-                                .tint(selectedMaskPathID == nil ? Palette.accent : Palette.secondaryText)
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            ForEach(surface.additionalMaskPaths ?? []) { path in
-                                Button { selectMaskPath(path.id) } label: {
-                                    Label(
-                                        path.name,
-                                        systemImage: path.operation == .include ? "plus.circle.fill" : "minus.circle.fill"
-                                    )
-                                }
-                                    .tint(selectedMaskPathID == path.id ? Palette.accent : Palette.secondaryText)
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                            }
-                        }
-                    }
-                    if let pathID = selectedMaskPathID,
-                       let path = surface.additionalMaskPaths?.first(where: { $0.id == pathID }) {
-                        HStack(spacing: 4) {
-                            Text(path.name)
-                                .font(.system(size: 7, weight: .medium, design: .monospaced))
-                                .foregroundColor(Palette.secondaryText)
-                            Picker("Path operation", selection: maskPathOperationBinding(surface, pathID: path.id)) {
-                                Text("Include area").tag(ProjectionMaskOperation.include)
-                                Text("Cut out area").tag(ProjectionMaskOperation.exclude)
-                            }
-                            .pickerStyle(.menu)
-                            .font(.system(size: 8))
-                            .disabled(isMappingGeometryLocked(surface))
-                            Button(role: .destructive) {
-                                session.removeMaskPath(path.id, on: surface.id)
-                                selectedMaskPathID = nil
-                                selectedMaskPointIndex = nil
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 8))
-                            .help("Delete this mask path")
-                            .disabled(isMappingGeometryLocked(surface))
-                            Spacer(minLength: 0)
-                        }
-                    }
-                }
+                Text("Drag a corner on the canvas or enter exact coordinates.")
+                    .font(.system(size: 7))
+                    .foregroundColor(Palette.tertiaryText)
 
-                Toggle("Enable Mesh Warp", isOn: Binding(
-                    get: { surface.meshWarp != nil },
-                    set: { enabled in
-                        session.setMeshWarpEnabled(enabled, on: surface.id)
-                        isMeshEditingEnabled = enabled
-                        if enabled {
-                            isMoveToolEnabled = false
-                            isMaskEditingEnabled = false
-                        }
-                    }
-                ))
-                .font(.system(size: 8, weight: .medium))
-                .toggleStyle(.checkbox)
-                .disabled(isMappingGeometryLocked(surface))
-                .help("Add independently draggable mesh points inside the four-corner keystone")
-                if surface.meshWarp != nil {
-                    HStack(spacing: 6) {
-                        Text("GRID")
-                            .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                            .foregroundColor(Palette.secondaryText)
-                        Picker("Mesh grid", selection: Binding(
-                            get: { surface.meshWarp?.subdivisionCount ?? 3 },
-                            set: { session.setMeshWarpSubdivisions($0, on: surface.id) }
-                        )) {
-                            ForEach(2...6, id: \.self) { divisions in
-                                Text("\(divisions) × \(divisions) cells").tag(divisions)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .font(.system(size: 8))
-                        .disabled(isMappingGeometryLocked(surface))
-                    }
-                    HStack(spacing: 6) {
-                        Text("Drag purple points to bend the mapped surface.")
-                            .font(.system(size: 7))
-                            .foregroundColor(Palette.tertiaryText)
-                        Spacer(minLength: 0)
-                        Button("Reset Mesh") { session.resetMeshWarp(on: surface.id) }
-                            .font(.system(size: 7, weight: .medium))
-                            .buttonStyle(.plain)
-                            .disabled(isMappingGeometryLocked(surface))
-                    }
-                }
                 HStack(spacing: 4) {
                     Text("CORNER")
                         .frame(width: 43, alignment: .leading)
@@ -2597,8 +3040,16 @@ struct MainWorkspaceView: View {
                             .font(.system(size: 8, weight: .semibold, design: .monospaced))
                             .foregroundColor(Palette.secondaryText)
                             .frame(width: 43, alignment: .leading)
-                        coordinateTextField("X", value: cornerCoordinateBinding(surface, cornerIndex: index, axis: .horizontal), disabled: surface.isLocked)
-                        coordinateTextField("Y", value: cornerCoordinateBinding(surface, cornerIndex: index, axis: .vertical), disabled: surface.isLocked)
+                        coordinateTextField(
+                            "X",
+                            value: cornerCoordinateBinding(surface, cornerIndex: index, axis: .horizontal),
+                            disabled: isMappingGeometryLocked(surface)
+                        )
+                        coordinateTextField(
+                            "Y",
+                            value: cornerCoordinateBinding(surface, cornerIndex: index, axis: .vertical),
+                            disabled: isMappingGeometryLocked(surface)
+                        )
                         Button {
                             session.resetCorner(index, on: surface.id)
                         } label: {
@@ -2611,7 +3062,7 @@ struct MainWorkspaceView: View {
                     }
                 }
 
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Text("H KEYSTONE")
                         .font(.system(size: 7, weight: .semibold, design: .monospaced))
                         .foregroundColor(Palette.secondaryText)
@@ -2622,10 +3073,9 @@ struct MainWorkspaceView: View {
                     geometryActionButton("plus", help: "Widen the top edge and narrow the bottom edge") {
                         session.adjustHorizontalKeystone(-keystoneStep, on: surface.id)
                     }
-                    Text("V KEYSTONE")
+                    Text("V")
                         .font(.system(size: 7, weight: .semibold, design: .monospaced))
                         .foregroundColor(Palette.secondaryText)
-                        .padding(.leading, 4)
                     geometryActionButton("minus", help: "Lean the left edge inward and the right edge outward") {
                         session.adjustVerticalKeystone(keystoneStep, on: surface.id)
                     }
@@ -2634,8 +3084,9 @@ struct MainWorkspaceView: View {
                     }
                     Spacer(minLength: 0)
                 }
+
                 HStack(spacing: 5) {
-                    Text("KEYSTONE STEP")
+                    Text("STEP")
                         .font(.system(size: 7, weight: .semibold, design: .monospaced))
                         .foregroundColor(Palette.tertiaryText)
                     Picker("Keystone step", selection: $keystoneStep) {
@@ -2647,162 +3098,6 @@ struct MainWorkspaceView: View {
                     .font(.system(size: 8))
                     .disabled(isMappingGeometryLocked(surface))
                     Spacer(minLength: 0)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("INDIVIDUAL EDGE WIDTH")
-                        .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                        .foregroundColor(Palette.tertiaryText)
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 3) {
-                        ForEach(0..<4, id: \.self) { edgeIndex in
-                            let edgeName = ["TOP", "RIGHT", "BOTTOM", "LEFT"][edgeIndex]
-                            HStack(spacing: 3) {
-                                Text(edgeName)
-                                    .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(Palette.secondaryText)
-                                    .frame(width: 40, alignment: .leading)
-                                geometryActionButton("minus", help: "Narrow the \(edgeName.lowercased()) edge") {
-                                    session.adjustSurfaceEdgeWidth(edgeIndex, by: -keystoneStep, on: surface.id)
-                                }
-                                geometryActionButton("plus", help: "Widen the \(edgeName.lowercased()) edge") {
-                                    session.adjustSurfaceEdgeWidth(edgeIndex, by: keystoneStep, on: surface.id)
-                                }
-                            }
-                        }
-                    }
-                    Text("Drag a cyan edge handle on the canvas to move that side.")
-                        .font(.system(size: 7))
-                        .foregroundColor(Palette.tertiaryText)
-                }
-
-                HStack(spacing: 4) {
-                    Text("MOVE")
-                        .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                        .foregroundColor(Palette.secondaryText)
-                        .frame(width: 43, alignment: .leading)
-                    geometryActionButton("arrow.left", help: "Move left 0.1%") { session.translateSurface(surface.id, dx: -0.001, dy: 0) }
-                    geometryActionButton("arrow.up", help: "Move up 0.1%") { session.translateSurface(surface.id, dx: 0, dy: -0.001) }
-                    geometryActionButton("arrow.down", help: "Move down 0.1%") { session.translateSurface(surface.id, dx: 0, dy: 0.001) }
-                    geometryActionButton("arrow.right", help: "Move right 0.1%") { session.translateSurface(surface.id, dx: 0.001, dy: 0) }
-                    Spacer(minLength: 0)
-                    Text("0.1% / tap")
-                        .font(.system(size: 7, design: .monospaced))
-                        .foregroundColor(Palette.tertiaryText)
-                }
-
-                HStack(spacing: 5) {
-                    Text("SCALE")
-                        .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                        .foregroundColor(Palette.secondaryText)
-                    geometryActionButton("minus", help: "Scale down 1%") { session.scaleSurface(surface.id, scaleX: 0.99, scaleY: 0.99) }
-                    geometryActionButton("plus", help: "Scale up 1%") { session.scaleSurface(surface.id, scaleX: 1.01, scaleY: 1.01) }
-                    Text("ROTATE")
-                        .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                        .foregroundColor(Palette.secondaryText)
-                        .padding(.leading, 5)
-                    geometryActionButton("rotate.left", help: "Rotate counterclockwise 1°") { session.rotateSurface(surface.id, degrees: -1) }
-                    geometryActionButton("rotate.right", help: "Rotate clockwise 1°") { session.rotateSurface(surface.id, degrees: 1) }
-                    Spacer(minLength: 0)
-                }
-
-                if let index = selectedMaskPointIndex, activeMaskPoints.indices.contains(index) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 4) {
-                            Text("VERTEX \(index + 1) / \(activeMaskPoints.count)")
-                                .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Palette.accentSoft)
-                                .frame(width: 75, alignment: .leading)
-                            Spacer(minLength: 0)
-                            Button {
-                                selectedMaskPointIndex = (index - 1 + activeMaskPoints.count) % activeMaskPoints.count
-                            } label: { Image(systemName: "chevron.left") }
-                                .help("Select previous mask vertex")
-                            Button {
-                                selectedMaskPointIndex = (index + 1) % activeMaskPoints.count
-                            } label: { Image(systemName: "chevron.right") }
-                                .help("Select next mask vertex")
-                            Button {
-                                insertSelectedMaskPoint(after: index, on: surface)
-                                selectedMaskPointIndex = index + 1
-                            } label: { Image(systemName: "plus") }
-                                .help("Insert a new vertex after this one")
-                                .disabled(isMappingGeometryLocked(surface) || activeMaskPoints.count >= 32)
-                            Button(role: .destructive) {
-                                removeSelectedMaskPoint(at: index, on: surface)
-                                selectedMaskPointIndex = nil
-                            } label: { Image(systemName: "trash") }
-                                .help("Delete selected mask vertex")
-                                .disabled(isMappingGeometryLocked(surface) || activeMaskPoints.count <= 3)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 8, weight: .medium))
-
-                        HStack(spacing: 3) {
-                                Text("SELECT VERTEX")
-                                .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Palette.tertiaryText)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 3) {
-                                    ForEach(activeMaskPoints.indices, id: \.self) { pointIndex in
-                                        Button {
-                                            selectedMaskPointIndex = pointIndex
-                                        } label: {
-                                            Text("\(pointIndex + 1)")
-                                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                                .frame(width: 24, height: 22)
-                                                .foregroundColor(selectedMaskPointIndex == pointIndex ? .black : Palette.secondaryText)
-                                                .background(selectedMaskPointIndex == pointIndex ? Palette.accent : Palette.control)
-                                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Select mask vertex \(pointIndex + 1)")
-                                    }
-                                }
-                            }
-                            .frame(height: 26)
-                        }
-
-                        HStack(spacing: 4) {
-                            Text("SOURCE %")
-                                .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Palette.tertiaryText)
-                            coordinateTextField("X", value: maskCoordinateBinding(surface, pointIndex: index, axis: .horizontal), disabled: surface.isLocked)
-                            coordinateTextField("Y", value: maskCoordinateBinding(surface, pointIndex: index, axis: .vertical), disabled: surface.isLocked)
-                        }
-
-                        HStack(spacing: 4) {
-                            Text("NUDGE")
-                                .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Palette.tertiaryText)
-                            Picker("Vertex nudge", selection: $maskNudgeStep) {
-                                Text("0.1%").tag(0.001)
-                                Text("0.5%").tag(0.005)
-                                Text("1%").tag(0.01)
-                            }
-                            .pickerStyle(.menu)
-                            .font(.system(size: 8))
-                            maskNudgeButton("arrow.left", help: "Move selected vertex left") {
-                                nudgeMaskVertex(surface, index: index, dx: -maskNudgeStep, dy: 0)
-                            }
-                            maskNudgeButton("arrow.up", help: "Move selected vertex up") {
-                                nudgeMaskVertex(surface, index: index, dx: 0, dy: -maskNudgeStep)
-                            }
-                            maskNudgeButton("arrow.down", help: "Move selected vertex down") {
-                                nudgeMaskVertex(surface, index: index, dx: 0, dy: maskNudgeStep)
-                            }
-                            maskNudgeButton("arrow.right", help: "Move selected vertex right") {
-                                nudgeMaskVertex(surface, index: index, dx: maskNudgeStep, dy: 0)
-                            }
-                            Spacer(minLength: 0)
-                        }
-
-                        if let outputPoint = ProjectiveTransform.sourceToOutput(activeMaskPoints[index], corners: surface.corners) {
-                            Text(String(format: "Canvas position  X %.1f%%  Y %.1f%%", outputPoint.x * 100, outputPoint.y * 100))
-                                .font(.system(size: 7, design: .monospaced))
-                                .foregroundColor(Palette.tertiaryText)
-                        }
-                    }
-                    .padding(.top, 3)
                 }
             }
         }
@@ -2833,30 +3128,6 @@ struct MainWorkspaceView: View {
         .disabled(selectedSurface.map(isMappingGeometryLocked) ?? true)
     }
 
-    private func maskNudgeButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 10, weight: .semibold))
-                .frame(width: 27, height: 25)
-                .background(Palette.control)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-        }
-        .buttonStyle(.plain)
-        .help(help)
-        .disabled(selectedSurface.map(isMappingGeometryLocked) ?? true)
-    }
-
-    private func nudgeMaskVertex(_ surface: ProjectionSurface, index: Int, dx: Double, dy: Double) {
-        let activePoints = maskPoints(for: surface)
-        guard activePoints.indices.contains(index),
-              let outputPoint = ProjectiveTransform.sourceToOutput(activePoints[index], corners: surface.corners),
-              let sourcePoint = ProjectiveTransform.outputToSource(
-                NormalizedPoint(outputPoint.x + dx, outputPoint.y + dy).clamped(),
-                corners: surface.corners
-              ) else { return }
-        updateSelectedMaskPoint(index, to: sourcePoint.clamped(), on: surface)
-    }
-
     private func cornerCoordinateBinding(
         _ surface: ProjectionSurface,
         cornerIndex: Int,
@@ -2873,28 +3144,6 @@ struct MainWorkspaceView: View {
                 var point = surface.corners[cornerIndex]
                 if axis == .horizontal { point.x = value / 100 } else { point.y = value / 100 }
                 session.updateCorner(cornerIndex, to: point, on: surface.id)
-            }
-        )
-    }
-
-    private func maskCoordinateBinding(
-        _ surface: ProjectionSurface,
-        pointIndex: Int,
-        axis: GeometryAxis
-    ) -> Binding<Double> {
-        Binding(
-            get: {
-                let points = maskPoints(for: surface)
-                guard points.indices.contains(pointIndex) else { return 0 }
-                let point = points[pointIndex]
-                return (axis == .horizontal ? point.x : point.y) * 100
-            },
-            set: { value in
-                let points = maskPoints(for: surface)
-                guard value.isFinite, points.indices.contains(pointIndex) else { return }
-                var point = points[pointIndex]
-                if axis == .horizontal { point.x = value / 100 } else { point.y = value / 100 }
-                updateSelectedMaskPoint(pointIndex, to: point, on: surface)
             }
         )
     }
@@ -2919,105 +3168,6 @@ struct MainWorkspaceView: View {
                 .foregroundColor(Palette.secondaryText)
                 .frame(width: 27, alignment: .trailing)
         }
-    }
-
-    private func outputBlendSlider(
-        _ title: String,
-        output: ProjectionOutput,
-        keyPath: WritableKeyPath<ProjectionOutput, Double>
-    ) -> some View {
-        let binding = Binding<Double>(
-            get: { output[keyPath: keyPath] },
-            set: { value in
-                var updated = output
-                updated[keyPath: keyPath] = value
-                session.updateOutput(updated)
-            }
-        )
-        return HStack(spacing: 5) {
-            Text(title)
-                .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                .foregroundColor(Palette.secondaryText)
-                .frame(width: 43, alignment: .leading)
-            Slider(value: binding, in: 0...0.25)
-                .controlSize(.mini)
-                .tint(Palette.accent)
-            Text(String(format: "%.0f%%", binding.wrappedValue * 100))
-                .font(.system(size: 7, weight: .medium, design: .monospaced))
-                .foregroundColor(Palette.secondaryText)
-                .frame(width: 28, alignment: .trailing)
-        }
-    }
-
-    private func outputMaskFeatherSlider(_ output: ProjectionOutput) -> some View {
-        let binding = Binding<Double>(
-            get: { output.exclusionFeather ?? 0 },
-            set: { value in
-                session.updateOutputMaskConfiguration(output.id) { $0.exclusionFeather = value }
-            }
-        )
-        return HStack(spacing: 5) {
-            Text("SOFT EDGE")
-                .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                .foregroundColor(Palette.tertiaryText)
-                .frame(width: 62, alignment: .leading)
-            Slider(value: binding, in: 0...0.05, onEditingChanged: { isEditing in
-                if isEditing { session.beginGeometryEdit() } else { session.endGeometryEdit() }
-            })
-                .controlSize(.mini)
-                .tint(Palette.accent)
-            Text(String(format: "%.1f%%", binding.wrappedValue * 100))
-                .font(.system(size: 7, weight: .medium, design: .monospaced))
-                .foregroundColor(Palette.secondaryText)
-                .frame(width: 40, alignment: .trailing)
-        }
-    }
-
-    private func contentTransformSlider(
-        _ title: String,
-        surface: ProjectionSurface,
-        keyPath: WritableKeyPath<SurfaceContentTransform, Double>,
-        range: ClosedRange<Double>,
-        format: String
-    ) -> some View {
-        let binding = Binding<Double>(
-            get: { (surface.contentTransform?.sanitized() ?? .identity)[keyPath: keyPath] },
-            set: { value in
-                session.updateContentTransform(on: surface.id) { $0[keyPath: keyPath] = value }
-            }
-        )
-        return HStack(spacing: 5) {
-            Text(title)
-                .font(.system(size: 7, weight: .semibold, design: .monospaced))
-                .foregroundColor(Palette.tertiaryText)
-                .frame(width: 62, alignment: .leading)
-            Slider(value: binding, in: range, onEditingChanged: { isEditing in
-                if isEditing { session.beginGeometryEdit() } else { session.endGeometryEdit() }
-            })
-                .controlSize(.mini)
-                .tint(Palette.accent)
-                .disabled(isMappingGeometryLocked(surface))
-            Text(String(format: format, binding.wrappedValue))
-                .font(.system(size: 7, weight: .medium, design: .monospaced))
-                .foregroundColor(Palette.secondaryText)
-                .frame(width: 40, alignment: .trailing)
-        }
-    }
-
-    private func contentTransformToggle(
-        _ title: String,
-        surface: ProjectionSurface,
-        keyPath: WritableKeyPath<SurfaceContentTransform, Bool>
-    ) -> some View {
-        Toggle(title, isOn: Binding(
-            get: { (surface.contentTransform?.sanitized() ?? .identity)[keyPath: keyPath] },
-            set: { value in
-                session.updateContentTransform(on: surface.id) { $0[keyPath: keyPath] = value }
-            }
-        ))
-        .font(.system(size: 7, weight: .medium))
-        .toggleStyle(.checkbox)
-        .disabled(isMappingGeometryLocked(surface))
     }
 
     private func correctionBinding(
@@ -3295,8 +3445,10 @@ struct MainWorkspaceView: View {
     }
 
     private func addSurface(_ surface: ProjectionSurface) {
+        var surface = surface
+        surface.outputID = mappingPreviewOutputID == ProjectionOutput.mainID ? nil : mappingPreviewOutputID
         session.addSurface(surface)
-        selectedSurfaceID = surface.id
+        selectSurface(surface.id)
     }
 
     private var footer: some View {
@@ -3363,178 +3515,22 @@ struct MainWorkspaceView: View {
         screens.first(where: { $0.id == selectedScreenID })?.screen.localizedName ?? "Select display"
     }
 
-    private func maskPoints(for surface: ProjectionSurface) -> [NormalizedPoint] {
-        guard let selectedMaskPathID,
-              let selectedPath = surface.additionalMaskPaths?.first(where: { $0.id == selectedMaskPathID }) else {
-            return surface.maskPoints
-        }
-        return selectedPath.points
-    }
-
-    private func selectMaskPath(_ pathID: UUID?) {
-        selectedMaskPathID = pathID
-        isMaskEditingEnabled = true
-        isMoveToolEnabled = false
-        isMeshEditingEnabled = false
-    }
-
-    private func selectedOutputMaskPath(for surface: ProjectionSurface) -> ProjectionMaskPath? {
-        guard let selectedOutputMaskPathID,
-              let output = session.outputs.first(where: { $0.id == (surface.outputID ?? ProjectionOutput.mainID) }) else {
-            return nil
-        }
-        return output.exclusionPaths?.first(where: { $0.id == selectedOutputMaskPathID })
-    }
-
-    private func selectOutputMaskPath(_ pathID: UUID, on outputID: UUID) {
-        selectedOutputMaskPathID = pathID
-        selectedOutputMaskPointIndex = nil
-        selectedMaskPathID = nil
-        isMaskEditingEnabled = false
-        isMeshEditingEnabled = false
-        isMoveToolEnabled = false
-        mappingPreviewOutputID = outputID
-    }
-
-    private func addOutputExclusion(_ output: ProjectionOutput, circular: Bool) {
-        let currentPaths = output.exclusionPaths ?? []
-        guard currentPaths.count < 8 else { return }
-        let points: [NormalizedPoint]
-        if circular {
-            points = (0..<24).map { index in
-                let angle = Double(index) * 2 * .pi / 24
-                return NormalizedPoint(0.5 + cos(angle) * 0.12, 0.5 + sin(angle) * 0.12)
-            }
-        } else {
-            points = [
-                NormalizedPoint(0.35, 0.35), NormalizedPoint(0.65, 0.35),
-                NormalizedPoint(0.65, 0.65), NormalizedPoint(0.35, 0.65)
-            ]
-        }
-        let path = ProjectionMaskPath(
-            name: "Exclusion \(currentPaths.count + 1)",
-            operation: .exclude,
-            points: points
-        )
-        session.updateOutputMaskConfiguration(output.id) { value in
-            value.exclusionPaths = (value.exclusionPaths ?? []) + [path]
-        }
-        selectOutputMaskPath(path.id, on: output.id)
-    }
-
-    private func updateOutputMaskPoint(_ index: Int, to point: NormalizedPoint, on surface: ProjectionSurface) {
-        let outputID = surface.outputID ?? ProjectionOutput.mainID
-        guard let pathID = selectedOutputMaskPathID else { return }
-        session.updateOutputMaskConfiguration(outputID) { output in
-            guard var paths = output.exclusionPaths,
-                  let pathIndex = paths.firstIndex(where: { $0.id == pathID }),
-                  paths[pathIndex].points.indices.contains(index) else { return }
-            paths[pathIndex].points[index] = point.clamped()
-            output.exclusionPaths = paths
-        }
-    }
-
-    private func insertOutputMaskPoint(after edgeIndex: Int, on surface: ProjectionSurface) {
-        let outputID = surface.outputID ?? ProjectionOutput.mainID
-        guard let pathID = selectedOutputMaskPathID else { return }
-        session.updateOutputMaskConfiguration(outputID) { output in
-            guard var paths = output.exclusionPaths,
-                  let pathIndex = paths.firstIndex(where: { $0.id == pathID }),
-                  paths[pathIndex].points.count < 32,
-                  paths[pathIndex].points.indices.contains(edgeIndex) else { return }
-            let nextIndex = (edgeIndex + 1) % paths[pathIndex].points.count
-            let start = paths[pathIndex].points[edgeIndex]
-            let end = paths[pathIndex].points[nextIndex]
-            paths[pathIndex].points.insert(
-                NormalizedPoint((start.x + end.x) * 0.5, (start.y + end.y) * 0.5),
-                at: edgeIndex + 1
-            )
-            output.exclusionPaths = paths
-        }
-    }
-
-    private func removeOutputMaskPoint(at index: Int, on surface: ProjectionSurface) {
-        let outputID = surface.outputID ?? ProjectionOutput.mainID
-        guard let pathID = selectedOutputMaskPathID else { return }
-        session.updateOutputMaskConfiguration(outputID) { output in
-            guard var paths = output.exclusionPaths,
-                  let pathIndex = paths.firstIndex(where: { $0.id == pathID }),
-                  paths[pathIndex].points.count > 3,
-                  paths[pathIndex].points.indices.contains(index) else { return }
-            paths[pathIndex].points.remove(at: index)
-            output.exclusionPaths = paths
-        }
-    }
-
     private func surfaceForMaskEditing(_ surface: ProjectionSurface) -> ProjectionSurface {
         var editingSurface = surface
-        editingSurface.maskPoints = maskPoints(for: surface)
         editingSurface.isLocked = isMappingGeometryLocked(surface)
         return editingSurface
     }
 
     private func updateSelectedMaskPoint(_ index: Int, to point: NormalizedPoint, on surface: ProjectionSurface) {
-        if let selectedMaskPathID,
-           surface.additionalMaskPaths?.contains(where: { $0.id == selectedMaskPathID }) == true {
-            session.updateMaskPathPoint(selectedMaskPathID, pointIndex: index, to: point, on: surface.id)
-        } else {
-            session.updateMaskPoint(index, to: point, on: surface.id)
-        }
+        session.updateMaskPoint(index, to: point, on: surface.id)
     }
 
     private func insertSelectedMaskPoint(after edgeIndex: Int, on surface: ProjectionSurface) {
-        if let selectedMaskPathID,
-           surface.additionalMaskPaths?.contains(where: { $0.id == selectedMaskPathID }) == true {
-            session.insertMaskPathPoint(after: edgeIndex, pathID: selectedMaskPathID, on: surface.id)
-        } else {
-            session.insertMaskPoint(after: edgeIndex, on: surface.id)
-        }
+        session.insertMaskPoint(after: edgeIndex, on: surface.id)
     }
 
     private func removeSelectedMaskPoint(at index: Int, on surface: ProjectionSurface) {
-        if let selectedMaskPathID,
-           surface.additionalMaskPaths?.contains(where: { $0.id == selectedMaskPathID }) == true {
-            session.removeMaskPathPoint(at: index, pathID: selectedMaskPathID, on: surface.id)
-        } else {
-            session.removeMaskPoint(at: index, on: surface.id)
-        }
-    }
-
-    private func addMaskPath(on surface: ProjectionSurface, operation: ProjectionMaskOperation) {
-        let points: [NormalizedPoint]
-        if operation == .exclude {
-            points = (0..<24).map { index in
-                let angle = Double(index) * 2 * .pi / 24
-                return NormalizedPoint(0.5 + cos(angle) * 0.12, 0.5 + sin(angle) * 0.12)
-            }
-        } else {
-            points = [
-                NormalizedPoint(0.35, 0.35), NormalizedPoint(0.65, 0.35),
-                NormalizedPoint(0.65, 0.65), NormalizedPoint(0.35, 0.65)
-            ]
-        }
-        let number = (surface.additionalMaskPaths?.count ?? 0) + 1
-        let name = operation == .exclude ? "Cutout \(number)" : "Region \(number)"
-        selectedMaskPathID = session.addMaskPath(
-            name: name,
-            operation: operation,
-            points: points,
-            on: surface.id
-        )
-        if selectedMaskPathID != nil {
-            isMaskEditingEnabled = true
-            isMoveToolEnabled = false
-            isMeshEditingEnabled = false
-        }
-    }
-
-    private func maskPathOperationBinding(_ surface: ProjectionSurface, pathID: UUID) -> Binding<ProjectionMaskOperation> {
-        Binding(
-            get: { surface.additionalMaskPaths?.first(where: { $0.id == pathID })?.operation ?? .include },
-            set: { operation in
-                session.setMaskPathOperation(pathID, operation: operation, on: surface.id)
-            }
-        )
+        session.removeMaskPoint(at: index, on: surface.id)
     }
 
     private var displayedPresentedFPS: Double {
@@ -3543,9 +3539,7 @@ struct MainWorkspaceView: View {
     }
 
     private var displayedLatePresentationPercent: Double? {
-        guard let activeOutputID = output.activeOutputID else {
-            return renderer.latePresentationPercentByOutputID.values.max()
-        }
+        guard let activeOutputID = output.activeOutputID else { return nil }
         return renderer.latePresentationPercentByOutputID[activeOutputID]
     }
 
@@ -3642,7 +3636,7 @@ struct MainWorkspaceView: View {
                 return
             }
             session.replaceMapping(with: document)
-            selectedSurfaceID = session.surfaces.first?.id
+            selectSurface(session.surfaces.first?.id)
             pendingNDIShowLayerReferences = []
             pendingSyphonShowLayerReferences = []
 
@@ -3718,7 +3712,7 @@ struct MainWorkspaceView: View {
                 }
             }
             restoreShowDocument(document)
-            selectedSurfaceID = document.surfaces.first?.id
+            selectSurface(document.surfaces.first?.id)
         } catch {
             showMappingError("Could not load the show file: \(error.localizedDescription)")
         }
@@ -3741,7 +3735,8 @@ struct MainWorkspaceView: View {
                         isLooping: $0.kind == .video ? $0.isLooping : nil,
                         isPlaying: $0.kind == .video ? $0.isPlaying : nil,
                         playbackTime: $0.kind == .video ? $0.playbackTimeSeconds : nil,
-                        playbackRate: $0.kind == .video ? $0.playbackRate : nil
+                        playbackRate: $0.kind == .video ? $0.playbackRate : nil,
+                        playbackRange: $0.kind == .video ? $0.playbackRange : nil
                     )
                 }
         )
@@ -3952,13 +3947,18 @@ struct MainWorkspaceView: View {
             alert.informativeText = recoveryDescription
             alert.addButton(withTitle: "Restore")
             alert.addButton(withTitle: "Start Fresh")
-            if alert.runModal() == .alertFirstButtonReturn {
-                restoreShowDocument(document)
-                selectedSurfaceID = document.surfaces.first?.id
-            } else {
-                try? FileManager.default.removeItem(at: url)
-                try? FileManager.default.removeItem(at: backupURL)
+            let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+                DispatchQueue.main.async {
+                    if response == .alertFirstButtonReturn {
+                        restoreShowDocument(document)
+                        selectSurface(document.surfaces.first?.id)
+                    } else {
+                        try? FileManager.default.removeItem(at: url)
+                        try? FileManager.default.removeItem(at: backupURL)
+                    }
+                }
             }
+            presentRecoveryAlert(alert, completion: handleResponse)
         } catch {
             showMappingError("Could not read the autosaved show: \(error.localizedDescription)")
         }
@@ -3997,6 +3997,22 @@ struct MainWorkspaceView: View {
             try encoder.encode(currentShowDocument()).write(to: url, options: .atomic)
         } catch {
             NSLog("ProMap autosave failed: %@", error.localizedDescription)
+        }
+    }
+
+    private func presentRecoveryAlert(
+        _ alert: NSAlert,
+        retryCount: Int = 0,
+        completion: @escaping (NSApplication.ModalResponse) -> Void
+    ) {
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: \.isVisible) {
+            alert.beginSheetModal(for: window, completionHandler: completion)
+        } else if retryCount < 8 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                presentRecoveryAlert(alert, retryCount: retryCount + 1, completion: completion)
+            }
+        } else {
+            NSLog("ProMap could not present the autosave recovery sheet because its window is unavailable.")
         }
     }
 
@@ -4085,7 +4101,7 @@ private struct DiagnosticsWorkspace: View {
                         value: latePresentationDescription,
                         detail: "Intervals longer than 1.5× the selected target. Cadence estimate, not GPU utilization.",
                         symbol: "waveform.path.ecg",
-                        warning: (latePresentationPercent ?? 0) >= 10
+                        warning: activeOutputID != nil && (latePresentationPercent ?? 0) >= 10
                     )
                     DiagnosticMetricCard(
                         title: "PROCESS CPU",
@@ -4108,7 +4124,7 @@ private struct DiagnosticsWorkspace: View {
                     DiagnosticMetricCard(
                         title: "PREVIEW QUALITY",
                         value: "\(Int(previewRenderScale * 100))% · \(previewFrameRate) fps",
-                        detail: "Editor and scene monitors only; projector output remains full resolution.",
+                        detail: "Black previews idle at 1 fps; active previews use this rate. Projector output stays full resolution.",
                         symbol: "rectangle.inset.filled"
                     )
                     DiagnosticMetricCard(
@@ -4187,11 +4203,12 @@ private struct DiagnosticsWorkspace: View {
     }
 
     private var latePresentationPercent: Double? {
-        guard let activeOutputID else { return renderer.latePresentationPercentByOutputID.values.max() }
+        guard let activeOutputID else { return nil }
         return renderer.latePresentationPercentByOutputID[activeOutputID]
     }
 
     private var latePresentationDescription: String {
+        guard activeOutputID != nil else { return "No active output" }
         guard let latePresentationPercent else { return "Waiting for frames" }
         return String(format: "%.0f%% of intervals", latePresentationPercent)
     }
@@ -4458,27 +4475,20 @@ private final class ProcessDiagnosticsMonitor: ObservableObject {
 private struct MappingEditorOverlay: View {
     let surface: ProjectionSurface
     let isMoveToolEnabled: Bool
+    let canMoveSelection: Bool
     let isMaskEditingEnabled: Bool
-    let isMeshEditingEnabled: Bool
     let showsGrid: Bool
     let snapToVertices: Bool
     let snapTargets: [NormalizedPoint]
     @Binding var selectedMaskPointIndex: Int?
-    let outputMaskPath: ProjectionMaskPath?
-    let isOutputMaskEditingEnabled: Bool
-    @Binding var selectedOutputMaskPointIndex: Int?
     let onBeginGeometryEdit: () -> Void
     let onEndGeometryEdit: () -> Void
     let onCorner: (Int, NormalizedPoint) -> Void
     let onEdgeMove: (Int, NormalizedPoint) -> Void
-    let onMeshControlPoint: (Int, NormalizedPoint) -> Void
     let onMaskPoint: (Int, NormalizedPoint) -> Void
     let onMove: (Double, Double) -> Void
     let onInsertMaskPoint: (Int) -> Void
     let onRemoveMaskPoint: (Int) -> Void
-    let onOutputMaskPoint: (Int, NormalizedPoint) -> Void
-    let onInsertOutputMaskPoint: (Int) -> Void
-    let onRemoveOutputMaskPoint: (Int) -> Void
 
     @State private var selectedCornerIndex: Int?
     @State private var selectedEdgeIndex: Int?
@@ -4512,61 +4522,32 @@ private struct MappingEditorOverlay: View {
                     guard surface.corners.count == 4 else { return }
                     var surfacePath = Path()
                     surfacePath.move(to: point(surface.corners[0], size))
-                    for corner in surface.corners.dropFirst() { surfacePath.addLine(to: point(corner, size)) }
+                    for corner in surface.corners.dropFirst() {
+                        surfacePath.addLine(to: point(corner, size))
+                    }
                     surfacePath.closeSubpath()
-                    context.stroke(surfacePath, with: .color(Color.white.opacity(0.95)), lineWidth: 2)
-
-                    if let outputMaskPath, outputMaskPath.points.count >= 3 {
-                        var exclusionPath = Path()
-                        exclusionPath.move(to: point(outputMaskPath.points[0], size))
-                        for vertex in outputMaskPath.points.dropFirst() {
-                            exclusionPath.addLine(to: point(vertex, size))
-                        }
-                        exclusionPath.closeSubpath()
-                        context.fill(exclusionPath, with: .color(Color.pink.opacity(0.12)))
-                        context.stroke(
-                            exclusionPath,
-                            with: .color(Color.pink),
-                            style: StrokeStyle(lineWidth: 2, dash: [6, 4])
-                        )
-                    }
-
-                    if isMeshEditingEnabled,
-                       let warp = surface.meshWarp?.sanitized(),
-                       let grid = surface.meshGridPoints {
-                        let side = warp.subdivisionCount + 1
-                        for row in 0..<side {
-                            var path = Path()
-                            for column in 0..<side {
-                                let location = point(grid[row * side + column], size)
-                                if column == 0 { path.move(to: location) } else { path.addLine(to: location) }
-                            }
-                            context.stroke(path, with: .color(Color.purple.opacity(0.82)), lineWidth: 1)
-                        }
-                        for column in 0..<side {
-                            var path = Path()
-                            for row in 0..<side {
-                                let location = point(grid[row * side + column], size)
-                                if row == 0 { path.move(to: location) } else { path.addLine(to: location) }
-                            }
-                            context.stroke(path, with: .color(Color.purple.opacity(0.82)), lineWidth: 1)
-                        }
-                    }
+                    context.stroke(surfacePath, with: .color(.white.opacity(0.95)), lineWidth: 2)
 
                     guard surface.maskPoints.count >= 3 else { return }
-                    var maskPath = Path()
                     let mapped = surface.maskPoints.compactMap {
                         ProjectiveTransform.sourceToOutput($0, corners: surface.corners)
                     }
                     guard let first = mapped.first else { return }
+                    var maskPath = Path()
                     maskPath.move(to: point(first, size))
-                    for vertex in mapped.dropFirst() { maskPath.addLine(to: point(vertex, size)) }
+                    for vertex in mapped.dropFirst() {
+                        maskPath.addLine(to: point(vertex, size))
+                    }
                     maskPath.closeSubpath()
-                    context.stroke(maskPath, with: .color(Color(red: 1, green: 0.67, blue: 0.23)), lineWidth: 2)
+                    context.stroke(
+                        maskPath,
+                        with: .color(Color(red: 1, green: 0.67, blue: 0.23)),
+                        lineWidth: 2
+                    )
                 }
+                .allowsHitTesting(false)
 
-                if !isMoveToolEnabled, !isMaskEditingEnabled, !isMeshEditingEnabled,
-                   !isOutputMaskEditingEnabled, surface.corners.count == 4 {
+                if !isMoveToolEnabled, !isMaskEditingEnabled, surface.corners.count == 4 {
                     ForEach(0..<4, id: \.self) { index in
                         let nextIndex = (index + 1) % 4
                         let edgeName = ["top", "right", "bottom", "left"][index]
@@ -4575,13 +4556,17 @@ private struct MappingEditorOverlay: View {
                         let midpoint = NormalizedPoint((start.x + end.x) * 0.5, (start.y + end.y) * 0.5)
                         ZStack {
                             RoundedRectangle(cornerRadius: 7)
-                                .fill(selectedEdgeIndex == index ? Color(red: 0.22, green: 0.9, blue: 1) : Color.white)
+                                .fill(selectedEdgeIndex == index
+                                    ? Color(red: 0.22, green: 0.9, blue: 1)
+                                    : Color.white)
                             RoundedRectangle(cornerRadius: 7)
                                 .stroke(Color.black.opacity(0.8), lineWidth: 1.2)
                             HStack(spacing: 2) {
                                 Text(["T", "R", "B", "L"][index])
                                     .font(.system(size: 8, weight: .heavy, design: .rounded))
-                                Image(systemName: index.isMultiple(of: 2) ? "arrow.up.and.down" : "arrow.left.and.right")
+                                Image(systemName: index.isMultiple(of: 2)
+                                    ? "arrow.up.and.down"
+                                    : "arrow.left.and.right")
                                     .font(.system(size: 7, weight: .bold))
                             }
                             .foregroundColor(.black)
@@ -4592,76 +4577,22 @@ private struct MappingEditorOverlay: View {
                         .zIndex(1.5)
                         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
                             .onChanged { value in
-                                beginPointGesture("edge-\(index)", startLocation: value.startLocation, anchor: midpoint, size: size)
+                                beginPointGesture(
+                                    "edge-\(index)",
+                                    startLocation: value.startLocation,
+                                    anchor: midpoint,
+                                    size: size
+                                )
                                 selectedEdgeIndex = index
                                 onEdgeMove(index, dragPoint(value.location, size))
                             }
                             .onEnded { _ in finishGesture("edge-\(index)") })
-                        .allowsHitTesting(!surface.isLocked)
+                        .allowsHitTesting(!surface.isLocked && canMoveSelection)
                         .help("Drag the \(edgeName) edge to move both corners together")
                     }
                 }
 
-                if isOutputMaskEditingEnabled, let outputMaskPath, outputMaskPath.points.count >= 3 {
-                    ForEach(outputMaskPath.points.indices, id: \.self) { index in
-                        let nextIndex = (index + 1) % outputMaskPath.points.count
-                        let start = outputMaskPath.points[index]
-                        let end = outputMaskPath.points[nextIndex]
-                        if outputMaskPath.points.count < 32 {
-                            Button { onInsertOutputMaskPoint(index) } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .frame(width: 30, height: 30)
-                                    .background(Color.pink)
-                                    .clipShape(Circle())
-                                    .overlay(Circle().stroke(Color.black.opacity(0.7), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                            .position(point(NormalizedPoint((start.x + end.x) * 0.5, (start.y + end.y) * 0.5), size))
-                            .help("Insert a vertex on this output exclusion edge")
-                            .zIndex(2)
-                        }
-                    }
-
-                    ForEach(Array(outputMaskPath.points.enumerated()), id: \.offset) { index, maskPoint in
-                        ZStack {
-                            Circle().fill(Color.pink.opacity(0.10))
-                            Circle()
-                                .fill(selectedOutputMaskPointIndex == index ? .white : Color.pink)
-                                .frame(width: 20, height: 20)
-                                .overlay(Circle().stroke(Color.black.opacity(0.9), lineWidth: 1.3))
-                            Text("\(index + 1)")
-                                .font(.system(size: 8, weight: .bold, design: .rounded))
-                                .foregroundColor(.black)
-                        }
-                        .frame(width: 52, height: 52)
-                        .contentShape(Circle())
-                        .position(point(maskPoint, size))
-                        .zIndex(3)
-                        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
-                            .onChanged { value in
-                                beginPointGesture(
-                                    "output-mask-\(index)",
-                                    startLocation: value.startLocation,
-                                    anchor: maskPoint,
-                                    size: size
-                                )
-                                selectedOutputMaskPointIndex = index
-                                onOutputMaskPoint(index, dragPoint(value.location, size).clamped())
-                            }
-                            .onEnded { _ in finishGesture("output-mask-\(index)") })
-                        .contextMenu {
-                            Button("Delete Exclusion Vertex \(index + 1)", role: .destructive) {
-                                onRemoveOutputMaskPoint(index)
-                            }
-                            .disabled(outputMaskPath.points.count <= 3)
-                        }
-                        .help("Output exclusion vertex \(index + 1). Drag to reshape; right-click to remove.")
-                    }
-                }
-
-                if isMoveToolEnabled, !isOutputMaskEditingEnabled, surface.corners.count == 4 {
+                if isMoveToolEnabled, surface.corners.count == 4 {
                     surfaceHitPath(size)
                         .fill(Color.white.opacity(0.001))
                         .contentShape(surfaceHitPath(size))
@@ -4671,54 +4602,17 @@ private struct MappingEditorOverlay: View {
                                 let deltaX = value.translation.width - lastMoveTranslation.width
                                 let deltaY = value.translation.height - lastMoveTranslation.height
                                 lastMoveTranslation = value.translation
-                                onMove(Double(deltaX / max(size.width, 1)), Double(deltaY / max(size.height, 1)))
+                                onMove(
+                                    Double(deltaX / max(size.width, 1)),
+                                    Double(deltaY / max(size.height, 1))
+                                )
                             }
                             .onEnded { _ in finishGesture("move") })
                         .allowsHitTesting(!surface.isLocked)
                         .zIndex(0.5)
                 }
 
-                if isMeshEditingEnabled,
-                   let warp = surface.meshWarp?.sanitized(),
-                   let grid = surface.meshGridPoints {
-                    let divisions = warp.subdivisionCount
-                    let side = divisions + 1
-                    ForEach(warp.controlOffsets.indices, id: \.self) { controlIndex in
-                        let interior = divisions - 1
-                        let row = controlIndex / interior + 1
-                        let column = controlIndex % interior + 1
-                        let gridIndex = row * side + column
-                        ZStack {
-                            Circle().fill(Color.purple.opacity(0.12))
-                            Circle()
-                                .fill(Color(red: 0.79, green: 0.55, blue: 1))
-                                .frame(width: 15, height: 15)
-                                .overlay(Circle().stroke(Color.black.opacity(0.85), lineWidth: 1.4))
-                            Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
-                                .font(.system(size: 6, weight: .black))
-                                .foregroundColor(.black)
-                        }
-                        .frame(width: 34, height: 34)
-                        .contentShape(Circle())
-                        .position(point(grid[gridIndex], size))
-                        .zIndex(2)
-                        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
-                            .onChanged { value in
-                                beginPointGesture(
-                                    "mesh-\(controlIndex)",
-                                    startLocation: value.startLocation,
-                                    anchor: grid[gridIndex],
-                                    size: size
-                                )
-                                onMeshControlPoint(controlIndex, dragPoint(value.location, size))
-                            }
-                            .onEnded { _ in finishGesture("mesh-\(controlIndex)") })
-                        .allowsHitTesting(!surface.isLocked && !isMoveToolEnabled && !isMaskEditingEnabled && !isOutputMaskEditingEnabled)
-                        .help("Mesh point \(controlIndex + 1). Drag to bend the output surface.")
-                    }
-                }
-
-                if isMaskEditingEnabled && !isOutputMaskEditingEnabled {
+                if isMaskEditingEnabled, surface.maskPoints.count >= 3 {
                     ForEach(surface.maskPoints.indices, id: \.self) { index in
                         let nextIndex = (index + 1) % surface.maskPoints.count
                         let start = surface.maskPoints[index]
@@ -4736,7 +4630,13 @@ private struct MappingEditorOverlay: View {
                                         .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
                                 }
                                 .buttonStyle(.plain)
-                                .position(point(NormalizedPoint((outputStart.x + outputEnd.x) * 0.5, (outputStart.y + outputEnd.y) * 0.5), size))
+                                .position(point(
+                                    NormalizedPoint(
+                                        (outputStart.x + outputEnd.x) * 0.5,
+                                        (outputStart.y + outputEnd.y) * 0.5
+                                    ),
+                                    size
+                                ))
                                 .disabled(surface.isLocked)
                                 .help("Insert a mask vertex on this edge")
                                 .zIndex(1)
@@ -4749,51 +4649,57 @@ private struct MappingEditorOverlay: View {
                     ZStack {
                         Circle().fill(Color.white.opacity(0.01))
                         Circle()
-                            .fill(selectedCornerIndex == index ? Color(red: 0.25, green: 0.78, blue: 1) : .white)
+                            .fill(selectedCornerIndex == index
+                                ? Color(red: 0.25, green: 0.78, blue: 1)
+                                : .white)
                             .frame(width: 17, height: 17)
                             .overlay(Circle().stroke(Color.black.opacity(0.8), lineWidth: 1.5))
                         Text("\(index + 1)")
                             .font(.system(size: 8, weight: .bold, design: .rounded))
                             .foregroundColor(.black)
                     }
-                        .frame(width: 34, height: 34)
-                        .contentShape(Circle())
-                        .position(point(corner, size))
-                        .zIndex(2)
-                        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
-                            .onChanged { value in
-                                beginPointGesture(
-                                    "corner-\(index)",
-                                    startLocation: value.startLocation,
-                                    anchor: corner,
-                                    size: size
-                                )
-                                selectedCornerIndex = index
-                                onCorner(index, dragPoint(value.location, size))
-                            }
-                            .onEnded { _ in finishGesture("corner-\(index)") })
-                        .allowsHitTesting(
-                            !isOutputMaskEditingEnabled && !surface.isLocked && !isMoveToolEnabled
-                                && !isMaskEditingEnabled && !isMeshEditingEnabled
-                        )
-                        .help("Corner \(index + 1). Drag to adjust keystone.")
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+                    .position(point(corner, size))
+                    .zIndex(2)
+                    .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
+                        .onChanged { value in
+                            beginPointGesture(
+                                "corner-\(index)",
+                                startLocation: value.startLocation,
+                                anchor: corner,
+                                size: size
+                            )
+                            selectedCornerIndex = index
+                            onCorner(index, dragPoint(value.location, size))
+                        }
+                        .onEnded { _ in finishGesture("corner-\(index)") })
+                    .allowsHitTesting(
+                        !surface.isLocked && !isMoveToolEnabled && !isMaskEditingEnabled
+                    )
+                    .help("Corner \(index + 1). Drag to adjust keystone.")
                 }
 
-                if isMaskEditingEnabled && !isOutputMaskEditingEnabled {
+                if isMaskEditingEnabled {
                     ForEach(Array(surface.maskPoints.enumerated()), id: \.offset) { index, maskPoint in
-                        if let outputPoint = ProjectiveTransform.sourceToOutput(maskPoint, corners: surface.corners) {
+                        if let outputPoint = ProjectiveTransform.sourceToOutput(
+                            maskPoint,
+                            corners: surface.corners
+                        ) {
                             ZStack {
                                 Circle().fill(Color(red: 1, green: 0.67, blue: 0.23).opacity(0.08))
                                 Circle()
-                                    .fill(selectedMaskPointIndex == index ? Color.white : Color(red: 1, green: 0.67, blue: 0.23))
+                                    .fill(selectedMaskPointIndex == index
+                                        ? Color.white
+                                        : Color(red: 1, green: 0.67, blue: 0.23))
                                     .frame(width: 20, height: 20)
                                     .overlay(Circle().stroke(Color.black.opacity(0.9), lineWidth: 1.3))
                                 Text("\(index + 1)")
                                     .font(.system(size: 8, weight: .bold, design: .rounded))
                                     .foregroundColor(.black)
                             }
-                                .frame(width: 52, height: 52)
-                                .contentShape(Circle())
+                            .frame(width: 52, height: 52)
+                            .contentShape(Circle())
                             .position(point(outputPoint, size))
                             .zIndex(1)
                             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
@@ -4806,19 +4712,22 @@ private struct MappingEditorOverlay: View {
                                     )
                                     selectedMaskPointIndex = index
                                     let draggedPoint = dragPoint(value.location, size)
-                                    if let sourcePoint = ProjectiveTransform.outputToSource(draggedPoint, corners: surface.corners) {
+                                    if let sourcePoint = ProjectiveTransform.outputToSource(
+                                        draggedPoint,
+                                        corners: surface.corners
+                                    ) {
                                         onMaskPoint(index, sourcePoint.clamped())
                                     }
                                 }
                                 .onEnded { _ in finishGesture("mask-\(index)") })
-                                .allowsHitTesting(!surface.isLocked)
-                                .contextMenu {
-                                    Button("Delete Vertex \(index + 1)", role: .destructive) {
-                                        onRemoveMaskPoint(index)
-                                    }
-                                    .disabled(surface.maskPoints.count <= 3 || surface.isLocked)
+                            .allowsHitTesting(!surface.isLocked)
+                            .contextMenu {
+                                Button("Delete Vertex \(index + 1)", role: .destructive) {
+                                    onRemoveMaskPoint(index)
                                 }
-                                .help("Mask vertex \(index + 1). Drag to reshape; right-click to remove.")
+                                .disabled(surface.maskPoints.count <= 3 || surface.isLocked)
+                            }
+                            .help("Mask vertex \(index + 1). Drag to reshape; right-click to remove.")
                         }
                     }
                 }
@@ -4832,7 +4741,9 @@ private struct MappingEditorOverlay: View {
         var path = Path()
         guard let first = surface.corners.first else { return path }
         path.move(to: point(first, size))
-        for corner in surface.corners.dropFirst() { path.addLine(to: point(corner, size)) }
+        for corner in surface.corners.dropFirst() {
+            path.addLine(to: point(corner, size))
+        }
         path.closeSubpath()
         return path
     }
@@ -4878,7 +4789,10 @@ private struct MappingEditorOverlay: View {
         var result = point
         if showsGrid {
             let step = 0.01
-            result = NormalizedPoint((result.x / step).rounded() * step, (result.y / step).rounded() * step)
+            result = NormalizedPoint(
+                (result.x / step).rounded() * step,
+                (result.y / step).rounded() * step
+            )
         }
         if snapToVertices,
            let nearest = snapTargets.min(by: { distance($0, result) < distance($1, result) }),
@@ -4900,7 +4814,6 @@ private struct MappingEditorOverlay: View {
         NormalizedPoint(point.x / max(size.width, 1), point.y / max(size.height, 1)).clamped()
     }
 }
-
 private func mediaSymbol(_ source: MediaSource) -> String {
     switch source.kind {
     case .image: return "photo"
@@ -4916,8 +4829,11 @@ private struct MediaClipCell: View {
     @ObservedObject var source: MediaSource
     let isSelected: Bool
     let isAssigned: Bool
+    let isFavorite: Bool
+    let canAddLayer: Bool
     let onAssign: () -> Void
     let onTogglePlayback: () -> Void
+    let onToggleFavorite: () -> Void
     let onAddLayer: () -> Void
     let onRemove: () -> Void
     let onEditGenerator: (VisualGenerator) -> Void
@@ -4976,6 +4892,14 @@ private struct MediaClipCell: View {
                                 Image(nsImage: previewImage)
                                     .resizable()
                                     .scaledToFill()
+                            } else if source.isShowingNDIFallbackMedia,
+                                      let fallbackImage = source.ndiFallbackMediaSource?.image {
+                                Image(nsImage: NSImage(
+                                    cgImage: fallbackImage,
+                                    size: CGSize(width: fallbackImage.width, height: fallbackImage.height)
+                                ))
+                                .resizable()
+                                .scaledToFill()
                             } else {
                                 Rectangle()
                                     .fill(Palette.background)
@@ -4987,9 +4911,11 @@ private struct MediaClipCell: View {
                             }
                             Text(source.isCaptureConnected
                                  ? (source.kind == .ndi ? "NDI · \(source.liveInputMetadata)" : (source.kind == .syphon ? "SYPHON · \(source.liveInputMetadata)" : "LIVE PREVIEW"))
-                                 : (source.kind == .ndi && source.ndiFallbackMode == .holdLastFrame && source.latestCaptureFrame != nil
-                                    ? "OFFLINE · HOLDING LAST"
-                                    : "DISCONNECTED"))
+                                 : (source.isShowingNDIFallbackMedia
+                                    ? "OFFLINE · FALLBACK MEDIA"
+                                    : (source.kind == .ndi && source.ndiFallbackMode == .holdLastFrame && source.latestCaptureFrame != nil
+                                        ? "OFFLINE · HOLDING LAST"
+                                        : "DISCONNECTED")))
                                 .font(.system(size: 6, weight: .bold, design: .monospaced))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 5)
@@ -4999,7 +4925,9 @@ private struct MediaClipCell: View {
                                 .padding(4)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
-                            SourcePreviewRefresh(source: source)
+                            if source.kind != .ndi {
+                                SourcePreviewRefresh(source: source)
+                            }
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 72)
@@ -5019,6 +4947,18 @@ private struct MediaClipCell: View {
             .help("Assign to the selected mask output")
 
             HStack(spacing: 6) {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: isFavorite ? "star.fill" : "star")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(isFavorite ? Palette.orange : Palette.secondaryText)
+                        .frame(width: 25, height: 23)
+                        .background(Palette.background)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help(isFavorite ? "Remove from favourites" : "Add to favourites")
+                .accessibilityLabel(isFavorite ? "Remove \(source.title) from favourites" : "Add \(source.title) to favourites")
+
                 if source.kind == .video {
                     Button(action: onTogglePlayback) {
                         Image(systemName: source.isPlaying ? "pause.fill" : "play.fill")
@@ -5170,7 +5110,10 @@ private struct MediaClipCell: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
                 .buttonStyle(.plain)
-                .help("Add another layer to the layer stack")
+                .disabled(!canAddLayer)
+                .help(canAddLayer
+                    ? "Add another layer to the layer stack"
+                    : "Layer limit reached. Raise Maximum active layers in Settings > Performance.")
                 Spacer(minLength: 0)
             }
         }
@@ -5185,6 +5128,7 @@ private struct MediaClipCell: View {
         .contextMenu {
             Button("Assign to Selected Mask", action: onAssign)
             Button("Add Layer", action: onAddLayer)
+                .disabled(!canAddLayer)
             Button("Remove from Library", role: .destructive, action: onRemove)
         }
     }
@@ -5208,7 +5152,9 @@ private struct MediaClipCell: View {
     }
 
     private var playbackControls: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let rangeStart = min(source.playbackRange.inPoint, max(source.playbackDurationSeconds, 0))
+        let rangeEnd = max(source.playbackOutPointSeconds, rangeStart + 0.01)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("CLIP PLAYBACK")
                     .font(.system(size: 8, weight: .semibold, design: .monospaced))
@@ -5247,7 +5193,7 @@ private struct MediaClipCell: View {
                     get: { isScrubbingPlayback ? playbackScrubPosition : source.playbackTimeSeconds },
                     set: { playbackScrubPosition = $0 }
                 ),
-                in: 0...max(source.playbackDurationSeconds, 0.01),
+                in: rangeStart...rangeEnd,
                 onEditingChanged: { isEditing in
                     if isEditing {
                         playbackScrubPosition = source.playbackTimeSeconds
@@ -5260,6 +5206,44 @@ private struct MediaClipCell: View {
             )
             .controlSize(.small)
             .disabled(source.playbackDurationSeconds <= 0)
+
+            HStack(spacing: 5) {
+                Text("RANGE")
+                    .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Palette.tertiaryText)
+                Text("IN \(playbackTimeLabel(source.playbackRange.inPoint))")
+                    .foregroundColor(Palette.accentSoft)
+                Spacer(minLength: 2)
+                Text("OUT \(playbackTimeLabel(source.playbackOutPointSeconds))")
+                    .foregroundColor(Palette.accentSoft)
+                Button("Reset") { source.resetPlaybackRange() }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 8, weight: .medium))
+                    .disabled(!source.playbackRange.isTrimmed)
+                    .help("Clear the in and out points")
+            }
+            .font(.system(size: 8, weight: .medium, design: .monospaced))
+
+            HStack(spacing: 7) {
+                Button {
+                    source.setPlaybackInPoint(source.playbackTimeSeconds)
+                } label: {
+                    Label("Set In", systemImage: "arrow.down")
+                }
+                .help("Set the in point at the current playhead")
+                .disabled(source.playbackDurationSeconds <= 0)
+
+                Button {
+                    source.setPlaybackOutPoint(source.playbackTimeSeconds)
+                } label: {
+                    Label("Set Out", systemImage: "arrow.up")
+                }
+                .help("Set the out point at the current playhead")
+                .disabled(source.playbackDurationSeconds <= 0)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .frame(maxWidth: .infinity)
 
             HStack(spacing: 8) {
                 Button { source.seekPlayback(by: -5) } label: { Text("−5s") }
@@ -5281,8 +5265,10 @@ private struct MediaClipCell: View {
 
     private func playbackTimeLabel(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "00:00" }
-        let wholeSeconds = Int(seconds.rounded(.down))
-        return String(format: "%02d:%02d", wholeSeconds / 60, wholeSeconds % 60)
+        let totalMilliseconds = Int((seconds * 1_000).rounded(.down))
+        let wholeSeconds = totalMilliseconds / 1_000
+        let milliseconds = totalMilliseconds % 1_000
+        return String(format: "%02d:%02d.%03d", wholeSeconds / 60, wholeSeconds % 60, milliseconds)
     }
 
     private func generatorSlider(
@@ -5390,10 +5376,27 @@ private struct SourcePreviewRefresh: View {
     }
 }
 
+private struct LayerDisplayEntry: Identifiable {
+    let index: Int
+    let layer: RenderLayer
+
+    var id: UUID { layer.id }
+}
+
+private struct LayerDisplaySection: Identifiable {
+    let groupName: String?
+    var entries: [LayerDisplayEntry]
+
+    var id: String {
+        "\(groupName ?? "layer")-\(entries.first?.id.uuidString ?? "empty")"
+    }
+}
+
 private struct LayerRow: View {
     let layer: RenderLayer
     @ObservedObject var source: MediaSource
     let availableSources: [MediaSource]
+    let availableGroups: [String]
     let number: Int
     let isSelected: Bool
     let onSelect: () -> Void
@@ -5410,6 +5413,9 @@ private struct LayerRow: View {
     let onRemove: () -> Void
     let onSelectSource: (MediaSource) -> Void
     let onEffectStack: ([SurfaceEffect]) -> Void
+    let onSetGroup: (String?) -> Void
+    let onCreateGroup: () -> Void
+    let onRenameGroup: () -> Void
     let userEffectPresets: [UserEffectPreset]
     let onSaveEffectPreset: ([SurfaceEffect]) -> Void
     let onDeleteEffectPreset: (UUID) -> Void
@@ -5421,10 +5427,15 @@ private struct LayerRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 9) {
-                Text(String(format: "%02d", number))
-                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Palette.tertiaryText)
-                    .frame(width: 20)
+                VStack(spacing: 3) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 7, weight: .semibold))
+                    Text(String(format: "%02d", number))
+                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                }
+                .foregroundColor(Palette.tertiaryText)
+                .frame(width: 20)
+                .help("Drag this row to reorder layers")
 
                 if isEditingName {
                     HStack(spacing: 4) {
@@ -5463,6 +5474,16 @@ private struct LayerRow: View {
                             Text(layer.displayName)
                                 .font(.system(size: 10, weight: .semibold))
                                 .lineLimit(1)
+                            if let groupName = layer.groupName {
+                                Text(groupName)
+                                    .font(.system(size: 7, weight: .medium, design: .monospaced))
+                                    .foregroundColor(Palette.accentSoft)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 2)
+                                    .background(Palette.accentSoft.opacity(0.12))
+                                    .clipShape(Capsule())
+                            }
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 7, weight: .bold))
                                 .foregroundColor(Palette.tertiaryText)
@@ -5556,6 +5577,25 @@ private struct LayerRow: View {
                     }
                     Button(action: onDuplicate) {
                         Label("Duplicate Layer", systemImage: "plus.square.on.square")
+                    }
+                    Section("Layer Group") {
+                        Button(action: onCreateGroup) {
+                            Label("Create New Group…", systemImage: "folder.badge.plus")
+                        }
+                        if !availableGroups.isEmpty {
+                            ForEach(availableGroups, id: \.self) { groupName in
+                                Button { onSetGroup(groupName) } label: {
+                                    Label(
+                                        groupName,
+                                        systemImage: layer.groupName == groupName ? "checkmark" : "folder"
+                                    )
+                                }
+                            }
+                        }
+                        if layer.groupName != nil {
+                            Button("Rename Group…", action: onRenameGroup)
+                            Button("Remove from Group") { onSetGroup(nil) }
+                        }
                     }
                     Divider()
                     Button { onToggleLock(layer.isLocked) } label: {
@@ -5819,7 +5859,7 @@ private struct LayerRow: View {
             }
             .toggleStyle(.checkbox)
             .font(.system(size: 9))
-            Text("This changes only the layer's sampled content. Surface corners, mesh and masks stay fixed.")
+            Text("This changes the source inside the surface. Its polygon mask and keystone stay fixed.")
                 .font(.system(size: 8))
                 .foregroundColor(Palette.tertiaryText)
                 .fixedSize(horizontal: false, vertical: true)
@@ -5927,12 +5967,50 @@ private extension Array {
     }
 }
 
+private struct WorkspacePanelDivider: View {
+    @Binding var panelWidth: Double
+    let widthRange: ClosedRange<Double>
+    let resizeDirection: Double
+
+    @State private var dragStartWidth: Double?
+    @State private var isHovering = false
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(Color.clear)
+            Capsule()
+                .fill(isHovering ? Palette.accent : Palette.border)
+                .frame(width: isHovering ? 3 : 1, height: 48)
+        }
+        .frame(width: 9)
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    if dragStartWidth == nil { dragStartWidth = panelWidth }
+                    let initialWidth = dragStartWidth ?? panelWidth
+                    panelWidth = min(
+                        max(initialWidth + value.translation.width * resizeDirection, widthRange.lowerBound),
+                        widthRange.upperBound
+                    )
+                }
+                .onEnded { _ in dragStartWidth = nil }
+        )
+        .accessibilityElement()
+        .accessibilityLabel("Resize workspace panel")
+        .accessibilityValue("\(Int(panelWidth)) points")
+        .help("Drag to resize this panel")
+    }
+}
+
 private struct MetalCanvas: NSViewRepresentable {
     let renderer: MetalRenderer
     let session: RenderSession
     var outputID = ProjectionOutput.mainID
     var preferredFramesPerSecond = 30
     var previewScale = 1.0
+    var continuesRenderingWhenEmpty = false
 
     func makeCoordinator() -> Coordinator {
         Coordinator(renderer: renderer)
@@ -5943,13 +6021,20 @@ private struct MetalCanvas: NSViewRepresentable {
             session: session,
             outputID: outputID,
             preferredFramesPerSecond: preferredFramesPerSecond,
-            previewScale: previewScale
+            previewScale: previewScale,
+            continuesRenderingWhenEmpty: continuesRenderingWhenEmpty
         )
     }
 
     func updateNSView(_ view: MTKView, context: Context) {
-        renderer.updateSession(for: view, session: session, outputID: outputID, previewScale: previewScale)
-        view.preferredFramesPerSecond = preferredFramesPerSecond
+        renderer.updateSession(
+            for: view,
+            session: session,
+            outputID: outputID,
+            previewScale: previewScale,
+            continuesRenderingWhenEmpty: continuesRenderingWhenEmpty
+        )
+        renderer.updatePreviewFrameRate(for: view, preferredFramesPerSecond: preferredFramesPerSecond)
     }
 
     static func dismantleNSView(_ view: MTKView, coordinator: Coordinator) {

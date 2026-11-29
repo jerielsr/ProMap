@@ -19,6 +19,7 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
     private(set) var device: MTLDevice?
     private var commandQueue: MTLCommandQueue?
     private var pipeline: MTLRenderPipelineState?
+    private var fastNDIPipeline: MTLRenderPipelineState?
     private var fallbackTexture: MTLTexture?
     private var textureCache: CVMetalTextureCache?
     private struct ViewRenderTarget {
@@ -28,6 +29,7 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
     }
     private var sessionsByView: [ObjectIdentifier: ViewRenderTarget] = [:]
     private let sessionsLock = NSLock()
+    private var previewSessionSubscriptions: [ObjectIdentifier: (sessionID: ObjectIdentifier, cancellable: AnyCancellable)] = [:]
     private let texturePruneLock = NSLock()
     private var lastTexturePruneTime: CFTimeInterval = 0
     private let frameRateLock = NSLock()
@@ -67,11 +69,13 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         let texture: MTLTexture
         let cvTexture: CVMetalTexture?
         let frameSequence: UInt64?
+        let isOpaqueSource: Bool
 
-        init(texture: MTLTexture, cvTexture: CVMetalTexture?, frameSequence: UInt64? = nil) {
+        init(texture: MTLTexture, cvTexture: CVMetalTexture?, frameSequence: UInt64? = nil, isOpaqueSource: Bool = false) {
             self.texture = texture
             self.cvTexture = cvTexture
             self.frameSequence = frameSequence
+            self.isOpaqueSource = isOpaqueSource
         }
     }
 
@@ -83,6 +87,18 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
     private let textureLock = NSLock()
     private var textures: [UUID: CachedTexture] = [:]
     private var failedTextureIDs: Set<UUID> = []
+    private struct FastMaskGeometryKey: Equatable {
+        let corners: [NormalizedPoint]
+        let maskPoints: [NormalizedPoint]
+    }
+    private struct FastMaskGeometry {
+        let key: FastMaskGeometryKey
+        // Each vertex is two float4 values: output/source coordinates, then clip W.
+        let packedVertices: [SIMD4<Float>]
+        let vertexCount: Int
+    }
+    private let fastMaskGeometryLock = NSLock()
+    private var fastMaskGeometryBySurfaceID: [UUID: FastMaskGeometry] = [:]
 
     override init() {
         super.init()
@@ -157,6 +173,16 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
 
         do {
             pipeline = try selectedDevice.makeRenderPipelineState(descriptor: descriptor)
+            let fastDescriptor = MTLRenderPipelineDescriptor()
+            fastDescriptor.vertexFunction = library.makeFunction(name: "fastMappingVertex")
+            fastDescriptor.fragmentFunction = library.makeFunction(name: "fastNDIFragment")
+            fastDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            fastDescriptor.colorAttachments[0].isBlendingEnabled = true
+            fastDescriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            fastDescriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            fastDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+            fastDescriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            fastNDIPipeline = try? selectedDevice.makeRenderPipelineState(descriptor: fastDescriptor)
             renderingAvailable = true
         } catch {
             gpuName = "Metal pipeline error: \(error.localizedDescription)"
@@ -169,19 +195,28 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         frame: CGRect = .zero,
         preferredFramesPerSecond: Int = 60,
         previewScale: Double = 1,
+        continuesRenderingWhenEmpty: Bool = false,
         isProjectorOutput: Bool = false,
         onClose: (() -> Void)? = nil
     ) -> MTKView {
         let view = OutputMetalView(frame: frame, device: device)
         view.colorPixelFormat = .bgra8Unorm
         view.isProjectorView = isProjectorOutput
+        view.continuesRenderingWhenEmpty = continuesRenderingWhenEmpty
         view.setPreviewScale(previewScale)
         view.framebufferOnly = !(isProjectorOutput && (NDIOutputService.shared.isEnabled || SyphonOutputService.shared.isEnabled))
+        view.desiredFramesPerSecond = max(preferredFramesPerSecond, 1)
         view.preferredFramesPerSecond = preferredFramesPerSecond
         view.enableSetNeedsDisplay = false
         view.isPaused = false
         view.closeOutput = onClose
-        updateSession(for: view, session: session, outputID: outputID, isProjectorOutput: isProjectorOutput)
+        updateSession(
+            for: view,
+            session: session,
+            outputID: outputID,
+            isProjectorOutput: isProjectorOutput,
+            continuesRenderingWhenEmpty: continuesRenderingWhenEmpty
+        )
         view.delegate = self
         return view
     }
@@ -191,21 +226,50 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         session: RenderSession,
         outputID: UUID = ProjectionOutput.mainID,
         isProjectorOutput: Bool = false,
-        previewScale: Double = 1
+        previewScale: Double = 1,
+        continuesRenderingWhenEmpty: Bool = false
     ) {
+        let viewID = ObjectIdentifier(view)
         sessionsLock.lock()
-        sessionsByView[ObjectIdentifier(view)] = ViewRenderTarget(
+        sessionsByView[viewID] = ViewRenderTarget(
             session: session,
             outputID: outputID,
             isProjectorOutput: isProjectorOutput
         )
         sessionsLock.unlock()
+        (view as? OutputMetalView)?.continuesRenderingWhenEmpty = continuesRenderingWhenEmpty
+        if !isProjectorOutput {
+            if previewSessionSubscriptions[viewID]?.sessionID != ObjectIdentifier(session) {
+                previewSessionSubscriptions[viewID]?.cancellable.cancel()
+                let previewView = view as? OutputMetalView
+                let sessionChanges = session.objectWillChange.map { _ in () }
+                let subscription = Publishers.Merge(sessionChanges, session.renderInvalidation)
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak previewView] _ in
+                        previewView?.wakeForRender()
+                    }
+                previewSessionSubscriptions[viewID] = (
+                    sessionID: ObjectIdentifier(session),
+                    cancellable: subscription
+                )
+            }
+            (view as? OutputMetalView)?.wakeForRender()
+        }
         (view as? OutputMetalView)?.setPreviewScale(previewScale)
     }
 
+    func updatePreviewFrameRate(for view: MTKView, preferredFramesPerSecond: Int) {
+        guard let previewView = view as? OutputMetalView else { return }
+        let desiredRate = max(preferredFramesPerSecond, 1)
+        previewView.desiredFramesPerSecond = desiredRate
+        previewView.preferredFramesPerSecond = desiredRate
+    }
+
     func releaseView(_ view: MTKView) {
+        let viewID = ObjectIdentifier(view)
+        previewSessionSubscriptions.removeValue(forKey: viewID)?.cancellable.cancel()
         sessionsLock.lock()
-        sessionsByView.removeValue(forKey: ObjectIdentifier(view))
+        sessionsByView.removeValue(forKey: viewID)
         sessionsLock.unlock()
         gpuTimingLock.lock()
         gpuTimingCounters.removeValue(forKey: ObjectIdentifier(view))
@@ -292,7 +356,7 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         counter.sampleCount += 1
         counter.lastSampleTime = now
         let elapsed = now - counter.windowStart
-        if elapsed >= 0.5 {
+        if elapsed >= 1.0 {
             counter.averageMilliseconds = counter.totalMilliseconds / Double(max(counter.sampleCount, 1))
             counter.windowStart = now
             counter.totalMilliseconds = 0
@@ -338,7 +402,7 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         let now = CACurrentMediaTime()
         cpuTimingLock.lock()
         cpuFrameBuildByView[viewID] = (outputID, milliseconds)
-        guard now - lastCPUFrameBuildPublishTime >= 0.5 else {
+        guard now - lastCPUFrameBuildPublishTime >= 1.0 else {
             cpuTimingLock.unlock()
             return
         }
@@ -384,7 +448,8 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
                 guard let reference = surface.sourcePath else { return nil }
                 return sourceByReference[reference]?.id
             }
-            return snapshot.layers.map { $0.source.id } + directSurfaceIDs
+            let fallbackMediaIDs = snapshot.sourceCatalog.compactMap { $0.ndiFallbackMediaSource?.id }
+            return snapshot.layers.map { $0.source.id } + directSurfaceIDs + fallbackMediaIDs
         })
         pruneUnusedTextures(keeping: sourceIDs)
     }
@@ -401,70 +466,46 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         else { return }
 
         let frameBuildStartTime = CACurrentMediaTime()
+        let snapshot = target.session.snapshot()
+        let hasRenderableContent = pipeline != nil
+            && Self.hasRenderableContent(in: snapshot, outputID: target.outputID)
         passDescriptor.colorAttachments[0].loadAction = .clear
         passDescriptor.colorAttachments[0].storeAction = .store
         passDescriptor.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
-
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
+        guard let outputEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
             return
         }
+        var encoder = outputEncoder
 
-        if let pipeline {
-            let snapshot = target.session.snapshot()
-            pruneUnusedTexturesIfNeeded()
-            if !snapshot.isBlackout && snapshot.outputIntensity > 0 {
-                encoder.setRenderPipelineState(pipeline)
+        var blankPreviewGeneration: UInt64?
+        if !target.isProjectorOutput, let previewView = view as? OutputMetalView {
+            previewView.preferredFramesPerSecond = hasRenderableContent
+                ? previewView.desiredFramesPerSecond
+                : 1
+            blankPreviewGeneration = hasRenderableContent || previewView.continuesRenderingWhenEmpty
+                ? nil
+                : previewView.renderGeneration
+        }
+        if hasRenderableContent, let pipeline {
+                pruneUnusedTexturesIfNeeded()
                 var inFlightCVTextures: [CVMetalTexture] = []
                 let pattern = snapshot.calibrationPattern
                 let hasSoloLayers = snapshot.layers.contains { $0.isEnabled && $0.isSolo }
-                let enabledLayers = snapshot.layers.filter { $0.isEnabled && (!hasSoloLayers || $0.isSolo) }
-                let layersByReference = Dictionary(grouping: snapshot.layers, by: { $0.source.reference })
+                let enabledLayers = snapshot.layers
+                    .filter { $0.isEnabled && (!hasSoloLayers || $0.isSolo) }
+                    .suffix(snapshot.maximumActiveLayers)
+                    .map { $0 }
+                let layersByReference = Dictionary(grouping: enabledLayers, by: { $0.source.reference })
                 let sourceByReference = Dictionary(
                     snapshot.sourceCatalog.map { ($0.reference, $0) },
                     uniquingKeysWith: { first, _ in first }
                 )
                 let outputSize = SIMD2<Float>(Float(drawable.texture.width), Float(drawable.texture.height))
-                let outputConfiguration = snapshot.outputs.first(where: { $0.id == target.outputID }) ?? .main
-                var edgeBlendWidths = SIMD4<Float>(
-                    Float(outputConfiguration.blendLeft),
-                    Float(outputConfiguration.blendRight),
-                    Float(outputConfiguration.blendTop),
-                    Float(outputConfiguration.blendBottom)
-                )
-                withUnsafeBytes(of: &edgeBlendWidths) { bytes in
-                    if let base = bytes.baseAddress {
-                        encoder.setFragmentBytes(base, length: bytes.count, index: 13)
-                    }
-                }
-                var outputMaskPoints: [SIMD2<Float>] = []
-                var outputMaskPointCounts: [UInt32] = []
-                for path in (outputConfiguration.exclusionPaths ?? []).prefix(8) where (3...32).contains(path.points.count) {
-                    outputMaskPoints.append(contentsOf: path.points.prefix(32).map {
-                        SIMD2<Float>(Float($0.x), Float($0.y))
-                    })
-                    outputMaskPointCounts.append(UInt32(min(path.points.count, 32)))
-                }
-                if outputMaskPoints.isEmpty {
-                    outputMaskPoints = [SIMD2<Float>(repeating: 0)]
-                    outputMaskPointCounts = [0]
-                }
-                outputMaskPoints.withUnsafeBytes { bytes in
-                    if let base = bytes.baseAddress {
-                        encoder.setFragmentBytes(base, length: bytes.count, index: 19)
-                    }
-                }
-                outputMaskPointCounts.withUnsafeBytes { bytes in
-                    if let base = bytes.baseAddress {
-                        encoder.setFragmentBytes(base, length: bytes.count, index: 20)
-                    }
-                }
-                var outputMaskCount = UInt32(outputMaskPointCounts.first == 0 ? 0 : outputMaskPointCounts.count)
-                encoder.setFragmentBytes(&outputMaskCount, length: MemoryLayout<UInt32>.size, index: 21)
-                var outputMaskFeather = Float(outputConfiguration.exclusionFeather ?? 0)
-                encoder.setFragmentBytes(&outputMaskFeather, length: MemoryLayout<Float>.size, index: 22)
-                for surface in snapshot.surfaces
-                    where (surface.outputID ?? ProjectionOutput.mainID) == target.outputID
-                        && surface.isVisible && !surface.isBlackout {
+                let activeSurfaces = snapshot.surfaces.filter {
+                    ($0.outputID ?? ProjectionOutput.mainID) == target.outputID
+                        && $0.isVisible && !$0.isBlackout && $0.hasUsableGeometry
+                }.suffix(snapshot.maximumVisibleSurfaces)
+                for surface in activeSurfaces {
                     let content = surface.contentTransform?.sanitized() ?? .identity
                     var contentParameters = SIMD4<Float>(
                         Float(content.zoomX),
@@ -472,15 +513,16 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
                         Float(content.offsetX),
                         Float(content.offsetY)
                     )
-                    encoder.setFragmentBytes(&contentParameters, length: MemoryLayout<SIMD4<Float>>.size, index: 16)
                     var contentRotation = Float(content.rotationDegrees * .pi / 180)
-                    encoder.setFragmentBytes(&contentRotation, length: MemoryLayout<Float>.size, index: 17)
                     var contentFlips: UInt32 = 0
                     if content.isFlippedHorizontally { contentFlips |= 1 }
                     if content.isFlippedVertically { contentFlips |= 2 }
-                    encoder.setFragmentBytes(&contentFlips, length: MemoryLayout<UInt32>.size, index: 18)
-                    var contentSkew = SIMD2<Float>(Float(content.skewX), Float(content.skewY))
-                    encoder.setFragmentBytes(&contentSkew, length: MemoryLayout<SIMD2<Float>>.size, index: 29)
+                    var contentSkew = SIMD4<Float>(
+                        Float(content.skewX),
+                        Float(content.skewY),
+                        0,
+                        0
+                    )
                     guard surface.hasUsableGeometry,
                           let transform = ProjectiveTransform.make(
                             from: surface.corners,
@@ -504,10 +546,24 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
                         assignedLayers = []
                     }
 
-                    let drawSources: [(CachedTexture, Float, [SurfaceEffect], VisualGenerator?, SurfaceContentTransform)]
+                    let drawSources: [(
+                        CachedTexture,
+                        Float,
+                        [SurfaceEffect],
+                        VisualGenerator?,
+                        SurfaceContentTransform,
+                        Bool
+                    )]
                     if pattern != .off {
                         guard let fallbackTexture else { continue }
-                        drawSources = [(CachedTexture(texture: fallbackTexture, cvTexture: nil), 1, [], nil, .identity)]
+                        drawSources = [(
+                            CachedTexture(texture: fallbackTexture, cvTexture: nil),
+                            1,
+                            [],
+                            nil,
+                            .identity,
+                            false
+                        )]
                     } else {
                         drawSources = assignedLayers.compactMap { layer in
                             guard layer.opacity > 0, let cached = texture(for: layer.source) else { return nil }
@@ -515,93 +571,137 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
                             return (
                                 cached,
                                 Float(layer.opacity),
-                                layer.effectStack ?? [],
+                                snapshot.visualEffectsEnabled ? layer.effectStack ?? [] : [],
                                 layer.source.generator,
-                                layer.contentTransform?.sanitized() ?? .identity
+                                layer.contentTransform?.sanitized() ?? .identity,
+                                layer.source.kind == .ndi
                             )
                         }
                     }
                     guard !drawSources.isEmpty else { continue }
 
                     let homography = transform.map(Float.init)
-                    let meshEnabled = surface.meshWarp != nil
-                    let vertexData = meshEnabled ? meshVertices(for: surface) : quadVertices(for: surface)
+                    let vertexData = quadVertices(for: surface)
                     guard !vertexData.isEmpty else { continue }
-                    let maskPaths = [
-                        ProjectionMaskPath(name: "Main", operation: .include, points: surface.maskPoints)
-                    ] + (surface.additionalMaskPaths ?? []).prefix(7)
+                    let colorCorrection = snapshot.visualEffectsEnabled
+                        ? surface.colorCorrection?.sanitized() ?? .neutral
+                        : .neutral
+                    let surfaceEffects = snapshot.visualEffectsEnabled
+                        ? (surface.effectStack ?? []).filter(\.isEnabled)
+                        : []
+                    let fastMappingCandidate = fastNDIPipeline != nil
+                        && content == .identity
+                        && surfaceEffects.isEmpty
+                        && colorCorrection == .neutral
+                        && pattern == .off
+                        && drawSources.allSatisfy { source in
+                            let (_, _, effects, generator, layerContent, isNDI) = source
+                            return isNDI
+                                && generator == nil
+                                && layerContent == .identity
+                                && effects.allSatisfy { !$0.isEnabled }
+                        }
+                    // Cache triangulated masks and use clip-space W for perspective-correct UV interpolation.
+                    let fastMaskGeometry = fastMappingCandidate
+                        ? fastMappingGeometry(for: surface, outputToSource: transform)
+                        : nil
+                    let useFastSurface = fastMappingCandidate && fastMaskGeometry != nil
                     var flattenedMaskPoints: [SIMD2<Float>] = []
-                    var maskPathPointCounts: [UInt32] = []
-                    var maskPathOperations: [UInt32] = []
-                    for maskPath in maskPaths.prefix(8) where maskPath.points.count >= 3 {
-                        flattenedMaskPoints.append(contentsOf: maskPath.points.prefix(32).map {
-                            SIMD2<Float>(Float($0.x), Float($0.y))
-                        })
-                        maskPathPointCounts.append(UInt32(min(maskPath.points.count, 32)))
-                        maskPathOperations.append(maskPath.operation == .exclude ? 1 : 0)
+                    if useFastSurface {
+                        flattenedMaskPoints = [SIMD2<Float>(repeating: 0)]
+                    } else {
+                        if surface.maskPoints.count >= 3 {
+                            flattenedMaskPoints = surface.maskPoints.prefix(32).map {
+                                SIMD2<Float>(Float($0.x), Float($0.y))
+                            }
+                        }
                     }
-                    guard !flattenedMaskPoints.isEmpty, !maskPathPointCounts.isEmpty else { continue }
+                    guard !flattenedMaskPoints.isEmpty else { continue }
 
-                    vertexData.withUnsafeBytes { bytes in
-                        if let base = bytes.baseAddress {
-                            encoder.setVertexBytes(base, length: bytes.count, index: 0)
+                    let bindSurfaceParameters: (MTLRenderCommandEncoder, [SIMD4<Float>]) -> Void
+                    if useFastSurface {
+                        bindSurfaceParameters = { _, _ in }
+                    } else {
+                        var maskPointCount = UInt32(flattenedMaskPoints.count)
+                        var colorAdjustments = SIMD4<Float>(
+                            Float(colorCorrection.contrast),
+                            Float(colorCorrection.saturation),
+                            Float(colorCorrection.exposure),
+                            Float(colorCorrection.gamma)
+                        )
+                        var rgbGain = SIMD3<Float>(
+                            Float(colorCorrection.redGain),
+                            Float(colorCorrection.greenGain),
+                            Float(colorCorrection.blueGain)
+                        )
+                        var colorLooks: UInt32 = 0
+                        if colorCorrection.isGrayscale { colorLooks |= 1 }
+                        if colorCorrection.isSepia { colorLooks |= 2 }
+                        if colorCorrection.isInverted { colorLooks |= 4 }
+                        bindSurfaceParameters = { renderEncoder, vertices in
+                            vertices.withUnsafeBytes { bytes in
+                                if let base = bytes.baseAddress {
+                                    renderEncoder.setVertexBytes(base, length: bytes.count, index: 0)
+                                }
+                            }
+                            homography.withUnsafeBytes { bytes in
+                                if let base = bytes.baseAddress {
+                                    renderEncoder.setFragmentBytes(base, length: bytes.count, index: 0)
+                                }
+                            }
+                            var outputSizeCopy = outputSize
+                            withUnsafeBytes(of: &outputSizeCopy) { bytes in
+                                if let base = bytes.baseAddress {
+                                    renderEncoder.setFragmentBytes(base, length: bytes.count, index: 1)
+                                }
+                            }
+                            flattenedMaskPoints.withUnsafeBytes { bytes in
+                                if let base = bytes.baseAddress {
+                                    renderEncoder.setFragmentBytes(base, length: bytes.count, index: 2)
+                                }
+                            }
+                            renderEncoder.setFragmentBytes(&maskPointCount, length: MemoryLayout<UInt32>.size, index: 3)
+                            renderEncoder.setFragmentBytes(&colorAdjustments, length: MemoryLayout<SIMD4<Float>>.size, index: 5)
+                            renderEncoder.setFragmentBytes(&rgbGain, length: MemoryLayout<SIMD3<Float>>.size, index: 6)
+                            renderEncoder.setFragmentBytes(&colorLooks, length: MemoryLayout<UInt32>.size, index: 7)
+                            renderEncoder.setFragmentBytes(&contentParameters, length: MemoryLayout<SIMD4<Float>>.size, index: 16)
+                            renderEncoder.setFragmentBytes(&contentRotation, length: MemoryLayout<Float>.size, index: 17)
+                            renderEncoder.setFragmentBytes(&contentFlips, length: MemoryLayout<UInt32>.size, index: 18)
+                            renderEncoder.setFragmentBytes(&contentSkew, length: MemoryLayout<SIMD4<Float>>.size, index: 29)
                         }
                     }
-                    homography.withUnsafeBytes { bytes in
-                        if let base = bytes.baseAddress {
-                            encoder.setFragmentBytes(base, length: bytes.count, index: 0)
+                    for (cachedTexture, layerOpacity, layerEffects, generator, layerContent, isNDISource) in drawSources {
+                        let sceneTransitionOpacity = Float(snapshot.surfaceTransitionOpacityByID[surface.id] ?? 1)
+                        let useFastNDIMapping = useFastSurface && isNDISource
+                        if useFastNDIMapping,
+                           let fastMaskGeometry,
+                           let fastNDIPipeline {
+                            encoder.setRenderPipelineState(fastNDIPipeline)
+                            fastMaskGeometry.packedVertices.withUnsafeBytes { bytes in
+                                if let base = bytes.baseAddress {
+                                    encoder.setVertexBytes(base, length: bytes.count, index: 0)
+                                }
+                            }
+                            var fastSettings = SIMD4<Float>(
+                                layerOpacity * Float(surface.opacity) * sceneTransitionOpacity,
+                                Float(surface.brightness * snapshot.outputIntensity),
+                                0,
+                                0
+                            )
+                            var sourceIsOpaque: UInt32 = cachedTexture.isOpaqueSource ? 1 : 0
+                            encoder.setFragmentTexture(cachedTexture.texture, index: 0)
+                            encoder.setFragmentBytes(&fastSettings, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+                            encoder.setFragmentBytes(&sourceIsOpaque, length: MemoryLayout<UInt32>.size, index: 1)
+                            encoder.drawPrimitives(
+                                type: .triangle,
+                                vertexStart: 0,
+                                vertexCount: fastMaskGeometry.vertexCount
+                            )
+                            continue
                         }
-                    }
-                    var outputSizeBytes = outputSize
-                    withUnsafeBytes(of: &outputSizeBytes) { bytes in
-                        if let base = bytes.baseAddress {
-                            encoder.setFragmentBytes(base, length: bytes.count, index: 1)
-                        }
-                    }
-                    flattenedMaskPoints.withUnsafeBytes { bytes in
-                        if let base = bytes.baseAddress {
-                            encoder.setFragmentBytes(base, length: bytes.count, index: 2)
-                        }
-                    }
-                    var maskPathCount = UInt32(maskPathPointCounts.count)
-                    encoder.setFragmentBytes(&maskPathCount, length: MemoryLayout<UInt32>.size, index: 3)
-                    maskPathPointCounts.withUnsafeBytes { bytes in
-                        if let base = bytes.baseAddress {
-                            encoder.setFragmentBytes(base, length: bytes.count, index: 14)
-                        }
-                    }
-                    maskPathOperations.withUnsafeBytes { bytes in
-                        if let base = bytes.baseAddress {
-                            encoder.setFragmentBytes(base, length: bytes.count, index: 15)
-                        }
-                    }
-                    var maskFeather = Float(surface.maskFeather ?? 0)
-                    encoder.setFragmentBytes(&maskFeather, length: MemoryLayout<Float>.size, index: 11)
-                    var useMeshWarp: UInt32 = meshEnabled ? 1 : 0
-                    encoder.setFragmentBytes(&useMeshWarp, length: MemoryLayout<UInt32>.size, index: 12)
 
-                    let colorCorrection = surface.colorCorrection?.sanitized() ?? .neutral
-                    var colorAdjustments = SIMD4<Float>(
-                        Float(colorCorrection.contrast),
-                        Float(colorCorrection.saturation),
-                        Float(colorCorrection.exposure),
-                        Float(colorCorrection.gamma)
-                    )
-                    var rgbGain = SIMD3<Float>(
-                        Float(colorCorrection.redGain),
-                        Float(colorCorrection.greenGain),
-                        Float(colorCorrection.blueGain)
-                    )
-                    var colorLooks: UInt32 = 0
-                    if colorCorrection.isGrayscale { colorLooks |= 1 }
-                    if colorCorrection.isSepia { colorLooks |= 2 }
-                    if colorCorrection.isInverted { colorLooks |= 4 }
-                    encoder.setFragmentBytes(&colorAdjustments, length: MemoryLayout<SIMD4<Float>>.size, index: 5)
-                    encoder.setFragmentBytes(&rgbGain, length: MemoryLayout<SIMD3<Float>>.size, index: 6)
-                    encoder.setFragmentBytes(&colorLooks, length: MemoryLayout<UInt32>.size, index: 7)
-
-                    let surfaceEffects = (surface.effectStack ?? []).filter(\.isEnabled)
-                    for (cachedTexture, layerOpacity, layerEffects, generator, layerContent) in drawSources {
+                        encoder.setRenderPipelineState(pipeline)
+                        bindSurfaceParameters(encoder, vertexData)
                         let activeEffects = (layerEffects.filter(\.isEnabled) + surfaceEffects)
                             .prefix(SurfaceEffect.maximumStackSize * 2)
                         var effectParameters: [SIMD4<Float>] = activeEffects.map { effect in
@@ -669,13 +769,12 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
                         var effectCount = effectCountValue
                         encoder.setFragmentBytes(&effectCount, length: MemoryLayout<UInt32>.size, index: 10)
 
-                        let sceneTransitionOpacity = Float(snapshot.surfaceTransitionOpacityByID[surface.id] ?? 1)
-                        var settings: SIMD4<Float> = [
+                        var settings = SIMD4<Float>(
                             layerOpacity * Float(surface.opacity) * sceneTransitionOpacity,
                             Float(surface.brightness * snapshot.outputIntensity),
                             pattern.shaderValue,
-                            surface.isMaskInverted ? 1 : 0
-                        ]
+                            snapshot.visualEffectsEnabled ? 1 : 0
+                        )
                         encoder.setFragmentTexture(cachedTexture.texture, index: 0)
                         encoder.setFragmentBytes(&settings, length: MemoryLayout<SIMD4<Float>>.size, index: 4)
                         var generatorParameters = SIMD4<Float>(repeating: 0)
@@ -717,10 +816,20 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
                         if layerContent.isFlippedHorizontally { layerContentFlips |= 1 }
                         if layerContent.isFlippedVertically { layerContentFlips |= 2 }
                         encoder.setFragmentBytes(&layerContentFlips, length: MemoryLayout<UInt32>.size, index: 28)
-                        var layerContentSkew = SIMD2<Float>(Float(layerContent.skewX), Float(layerContent.skewY))
-                        encoder.setFragmentBytes(&layerContentSkew, length: MemoryLayout<SIMD2<Float>>.size, index: 30)
+                        var sourceFlags: UInt32 = cachedTexture.isOpaqueSource ? 2 : 0
+                        var layerContentSkewAndSourceFlags = SIMD4<Float>(
+                            Float(layerContent.skewX),
+                            Float(layerContent.skewY),
+                            Float(sourceFlags),
+                            0
+                        )
+                        encoder.setFragmentBytes(
+                            &layerContentSkewAndSourceFlags,
+                            length: MemoryLayout<SIMD4<Float>>.size,
+                            index: 30
+                        )
                         encoder.drawPrimitives(
-                            type: meshEnabled ? .triangle : .triangleStrip,
+                            type: .triangleStrip,
                             vertexStart: 0,
                             vertexCount: vertexData.count
                         )
@@ -731,15 +840,15 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
                         withExtendedLifetime(inFlightCVTextures) {}
                     }
                 }
-            }
         }
 
         encoder.endEncoding()
-        if target.isProjectorOutput {
+        if target.isProjectorOutput, !view.framebufferOnly {
             SyphonOutputService.shared.publishFrame(drawable.texture, commandBuffer: commandBuffer, outputID: target.outputID)
         }
         let ndiOutput = NDIOutputService.shared
         if target.isProjectorOutput,
+           !view.framebufferOnly,
            let renderDevice = device,
            let buffer = ndiOutput.beginFrameCapture(
                 for: target.outputID,
@@ -778,15 +887,22 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         let viewID = ObjectIdentifier(view)
         let targetFramesPerSecond = max(view.preferredFramesPerSecond, 1)
         let outputID = target.outputID
-        drawable.addPresentedHandler { [weak self] _ in
-            self?.recordPresentedFrame(
-                for: viewID,
-                targetFramesPerSecond: targetFramesPerSecond,
-                isProjectorOutput: target.isProjectorOutput
-            )
+        if target.isProjectorOutput || hasRenderableContent {
+            drawable.addPresentedHandler { [weak self] _ in
+                self?.recordPresentedFrame(
+                    for: viewID,
+                    targetFramesPerSecond: targetFramesPerSecond,
+                    isProjectorOutput: target.isProjectorOutput
+                )
+            }
         }
         commandBuffer.addCompletedHandler { [weak self] completedBuffer in
+            if let blankPreviewGeneration,
+               let previewView = view as? OutputMetalView {
+                previewView.pauseAfterEmptyFrame(generation: blankPreviewGeneration)
+            }
             guard completedBuffer.status == .completed else { return }
+            guard target.isProjectorOutput || hasRenderableContent else { return }
             guard completedBuffer.gpuStartTime > 0,
                   completedBuffer.gpuEndTime > completedBuffer.gpuStartTime else {
                 self?.recordMissingGPUTimestamp(
@@ -805,11 +921,13 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
             )
         }
         commandBuffer.present(drawable)
-        recordCPUFrameBuild(
-            (CACurrentMediaTime() - frameBuildStartTime) * 1_000,
-            for: viewID,
-            outputID: outputID
-        )
+        if target.isProjectorOutput || hasRenderableContent {
+            recordCPUFrameBuild(
+                (CACurrentMediaTime() - frameBuildStartTime) * 1_000,
+                for: viewID,
+                outputID: outputID
+            )
+        }
         commandBuffer.commit()
     }
 
@@ -846,7 +964,7 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         counter.lastPresentedTime = now
         counter.frameCount += 1
         let elapsed = now - counter.intervalStart
-        guard elapsed >= 0.5 else {
+        guard elapsed >= 1.0 else {
             frameRateCounters[viewID] = counter
             frameRateLock.unlock()
             return
@@ -875,7 +993,37 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         }
     }
 
-    private func quadVertices(for surface: ProjectionSurface) -> [SIMD4<Float>] {
+    private static func hasRenderableContent(in snapshot: RenderSnapshot, outputID: UUID) -> Bool {
+        guard !snapshot.isBlackout, snapshot.outputIntensity > 0 else { return false }
+        let hasSoloLayers = snapshot.layers.contains { $0.isEnabled && $0.isSolo }
+        let activeLayers = snapshot.layers
+            .filter { $0.isEnabled && (!hasSoloLayers || $0.isSolo) }
+            .suffix(snapshot.maximumActiveLayers)
+        let activeLayerReferences = Set(activeLayers.map { $0.source.reference })
+        let surfaces = snapshot.surfaces.filter {
+            ($0.outputID ?? ProjectionOutput.mainID) == outputID
+                && $0.isVisible
+                && !$0.isBlackout
+                && $0.hasUsableGeometry
+        }.suffix(snapshot.maximumVisibleSurfaces)
+        guard !surfaces.isEmpty else { return false }
+        if snapshot.calibrationPattern != .off { return true }
+
+        for surface in surfaces {
+            if surface.usesLayerStack && surface.sourcePath == nil && !activeLayers.isEmpty {
+                return true
+            }
+            guard let sourcePath = surface.sourcePath else { continue }
+            if activeLayerReferences.contains(sourcePath)
+                || (!snapshot.layers.contains(where: { $0.source.reference == sourcePath })
+                    && snapshot.sourceCatalog.contains(where: { $0.reference == sourcePath })) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func quadVertices(for surface: RenderSurface) -> [SIMD4<Float>] {
         guard surface.corners.count == 4 else { return [] }
         let vertices: [(NormalizedPoint, NormalizedPoint)] = [
             (surface.corners[0], NormalizedPoint(0, 0)),
@@ -888,35 +1036,210 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
         }
     }
 
-    private func meshVertices(for surface: ProjectionSurface) -> [SIMD4<Float>] {
-        guard let warp = surface.meshWarp?.sanitized(), let grid = surface.meshGridPoints else { return [] }
-        let divisions = warp.subdivisionCount
-        let side = divisions + 1
-        guard grid.count == side * side else { return [] }
-        func vertex(_ row: Int, _ column: Int) -> SIMD4<Float> {
-            let output = grid[row * side + column]
-            return SIMD4<Float>(
-                Float(output.x),
-                Float(output.y),
-                Float(column) / Float(divisions),
-                Float(row) / Float(divisions)
-            )
+    private func fastMappingGeometry(
+        for surface: RenderSurface,
+        outputToSource: [Double]
+    ) -> FastMaskGeometry? {
+        let key = FastMaskGeometryKey(
+            corners: surface.corners,
+            maskPoints: Array(surface.maskPoints.prefix(32))
+        )
+        fastMaskGeometryLock.lock()
+        if let cached = fastMaskGeometryBySurfaceID[surface.id], cached.key == key {
+            fastMaskGeometryLock.unlock()
+            return cached
         }
-        var result: [SIMD4<Float>] = []
-        result.reserveCapacity(divisions * divisions * 6)
-        for row in 0..<divisions {
-            for column in 0..<divisions {
-                let topLeft = vertex(row, column)
-                let topRight = vertex(row, column + 1)
-                let bottomLeft = vertex(row + 1, column)
-                let bottomRight = vertex(row + 1, column + 1)
-                result.append(contentsOf: [topLeft, topRight, bottomRight, topLeft, bottomRight, bottomLeft])
+        fastMaskGeometryLock.unlock()
+
+        guard outputToSource.count == 9,
+              let vertices = maskedSurfaceVertices(for: surface) else { return nil }
+        var packedVertices: [SIMD4<Float>] = []
+        packedVertices.reserveCapacity(vertices.count * 2)
+        for vertex in vertices {
+            let x = Double(vertex.x)
+            let y = Double(vertex.y)
+            let denominator = outputToSource[6] * x + outputToSource[7] * y + outputToSource[8]
+            guard denominator.isFinite, abs(denominator) > 0.000001 else { return nil }
+            let clipW = Float(1 / denominator)
+            guard clipW.isFinite else { return nil }
+            packedVertices.append(vertex)
+            packedVertices.append(SIMD4<Float>(clipW, 0, 0, 0))
+        }
+        let geometry = FastMaskGeometry(
+            key: key,
+            packedVertices: packedVertices,
+            vertexCount: vertices.count
+        )
+        fastMaskGeometryLock.lock()
+        fastMaskGeometryBySurfaceID[surface.id] = geometry
+        fastMaskGeometryLock.unlock()
+        return geometry
+    }
+
+    private func maskedSurfaceVertices(for surface: RenderSurface) -> [SIMD4<Float>]? {
+        var points = Array(surface.maskPoints.prefix(32))
+        guard points.count >= 3,
+              points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }),
+              let sourceToOutput = ProjectiveTransform.make(
+                from: ProjectionSurface.rectanglePoints,
+                to: surface.corners
+              ) else { return nil }
+
+        var removedPoint = true
+        while removedPoint && points.count > 3 {
+            removedPoint = false
+            for index in points.indices {
+                let previous = points[(index + points.count - 1) % points.count]
+                let current = points[index]
+                let next = points[(index + 1) % points.count]
+                let incomingX = current.x - previous.x
+                let incomingY = current.y - previous.y
+                let outgoingX = next.x - current.x
+                let outgoingY = next.y - current.y
+                let cross = incomingX * outgoingY - incomingY * outgoingX
+                let distanceSquared = incomingX * incomingX + incomingY * incomingY
+                if distanceSquared < 0.0000000001 || abs(cross) < 0.00000001 {
+                    points.remove(at: index)
+                    removedPoint = true
+                    break
+                }
             }
         }
-        return result
+        guard points.count >= 3, abs(ProjectiveTransform.signedArea(points)) > 0.000001,
+              isSimpleMaskPolygon(points),
+              let triangles = triangulatedMask(points) else { return nil }
+
+        var vertices: [SIMD4<Float>] = []
+        vertices.reserveCapacity(triangles.count * 3)
+        for triangle in triangles {
+            for pointIndex in [triangle.0, triangle.1, triangle.2] {
+                let source = points[pointIndex]
+                guard let output = ProjectiveTransform.apply(sourceToOutput, to: source),
+                      output.x.isFinite, output.y.isFinite else { return nil }
+                vertices.append(SIMD4<Float>(
+                    Float(output.x),
+                    Float(output.y),
+                    Float(source.x),
+                    Float(source.y)
+                ))
+            }
+        }
+        return vertices.isEmpty ? nil : vertices
+    }
+
+    private func triangulatedMask(_ points: [NormalizedPoint]) -> [(Int, Int, Int)]? {
+        let winding = ProjectiveTransform.signedArea(points) > 0 ? 1.0 : -1.0
+        var remaining = Array(points.indices)
+        var triangles: [(Int, Int, Int)] = []
+        triangles.reserveCapacity(points.count - 2)
+
+        while remaining.count > 3 {
+            var foundEar = false
+            for cursor in remaining.indices {
+                let previousIndex = remaining[(cursor + remaining.count - 1) % remaining.count]
+                let currentIndex = remaining[cursor]
+                let nextIndex = remaining[(cursor + 1) % remaining.count]
+                let previous = points[previousIndex]
+                let current = points[currentIndex]
+                let next = points[nextIndex]
+                let turn = cross(previous, current, next) * winding
+                guard turn > 0.00000001 else { continue }
+
+                let containsAnotherPoint = remaining.contains { candidateIndex in
+                    guard candidateIndex != previousIndex,
+                          candidateIndex != currentIndex,
+                          candidateIndex != nextIndex else { return false }
+                    return isInsideTriangle(points[candidateIndex], previous, current, next, winding: winding)
+                }
+                guard !containsAnotherPoint else { continue }
+
+                triangles.append((previousIndex, currentIndex, nextIndex))
+                remaining.remove(at: cursor)
+                foundEar = true
+                break
+            }
+            guard foundEar else { return nil }
+        }
+
+        guard remaining.count == 3 else { return nil }
+        triangles.append((remaining[0], remaining[1], remaining[2]))
+        return triangles
+    }
+
+    private func isSimpleMaskPolygon(_ points: [NormalizedPoint]) -> Bool {
+        for firstIndex in points.indices {
+            let firstNext = (firstIndex + 1) % points.count
+            for secondIndex in points.indices where secondIndex > firstIndex {
+                let secondNext = (secondIndex + 1) % points.count
+                if firstIndex == secondIndex || firstNext == secondIndex || secondNext == firstIndex {
+                    continue
+                }
+                if segmentsIntersect(
+                    points[firstIndex], points[firstNext],
+                    points[secondIndex], points[secondNext]
+                ) { return false }
+            }
+        }
+        return true
+    }
+
+    private func segmentsIntersect(
+        _ a: NormalizedPoint,
+        _ b: NormalizedPoint,
+        _ c: NormalizedPoint,
+        _ d: NormalizedPoint
+    ) -> Bool {
+        let abC = cross(a, b, c)
+        let abD = cross(a, b, d)
+        let cdA = cross(c, d, a)
+        let cdB = cross(c, d, b)
+        let epsilon = 0.00000001
+        if abs(abC) <= epsilon && isOnSegment(c, a, b, epsilon: epsilon) { return true }
+        if abs(abD) <= epsilon && isOnSegment(d, a, b, epsilon: epsilon) { return true }
+        if abs(cdA) <= epsilon && isOnSegment(a, c, d, epsilon: epsilon) { return true }
+        if abs(cdB) <= epsilon && isOnSegment(b, c, d, epsilon: epsilon) { return true }
+        return (abC > 0) != (abD > 0) && (cdA > 0) != (cdB > 0)
+    }
+
+    private func isOnSegment(
+        _ point: NormalizedPoint,
+        _ start: NormalizedPoint,
+        _ end: NormalizedPoint,
+        epsilon: Double
+    ) -> Bool {
+        point.x >= min(start.x, end.x) - epsilon
+            && point.x <= max(start.x, end.x) + epsilon
+            && point.y >= min(start.y, end.y) - epsilon
+            && point.y <= max(start.y, end.y) + epsilon
+    }
+
+    private func isInsideTriangle(
+        _ point: NormalizedPoint,
+        _ first: NormalizedPoint,
+        _ second: NormalizedPoint,
+        _ third: NormalizedPoint,
+        winding: Double
+    ) -> Bool {
+        let epsilon = -0.00000001
+        return cross(first, second, point) * winding >= epsilon
+            && cross(second, third, point) * winding >= epsilon
+            && cross(third, first, point) * winding >= epsilon
+    }
+
+    private func cross(_ first: NormalizedPoint, _ second: NormalizedPoint, _ third: NormalizedPoint) -> Double {
+        (second.x - first.x) * (third.y - first.y)
+            - (second.y - first.y) * (third.x - first.x)
     }
 
     private func texture(for source: MediaSource) -> CachedTexture? {
+        if source.kind == .ndi {
+            if !source.isCaptureConnected,
+               source.ndiFallbackMode == .fallbackMedia,
+               let fallbackMediaSource = source.ndiFallbackMediaSource {
+                return texture(for: fallbackMediaSource)
+            }
+        }
+
         textureLock.lock()
         defer { textureLock.unlock() }
 
@@ -962,11 +1285,13 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
 
         let pixelBuffer: CVPixelBuffer?
         let frameSequence: UInt64?
+        var isOpaqueSource = false
         switch source.kind {
         case .capture, .ndi, .syphon:
             let frame = source.latestCaptureFrame
             pixelBuffer = frame?.pixelBuffer
             frameSequence = frame?.sequence
+            isOpaqueSource = frame.map { !$0.hasAlpha } ?? false
         case .video:
             guard let videoOutput = source.videoOutput else { return textures[source.id] }
             let itemTime = videoOutput.itemTime(forHostTime: CACurrentMediaTime())
@@ -1000,7 +1325,8 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
             textures[source.id] = CachedTexture(
                 texture: metalTexture,
                 cvTexture: cvTexture,
-                frameSequence: frameSequence
+                frameSequence: frameSequence,
+                isOpaqueSource: isOpaqueSource
             )
         }
 
@@ -1018,10 +1344,28 @@ final class MetalRenderer: NSObject, ObservableObject, MTKViewDelegate {
 private final class OutputMetalView: MTKView {
     var closeOutput: (() -> Void)?
     var isProjectorView = false
+    var continuesRenderingWhenEmpty = false
+    var desiredFramesPerSecond = 10
     private var previewScale = 1.0
+    private(set) var renderGeneration: UInt64 = 0
+
+    func wakeForRender() {
+        renderGeneration &+= 1
+        isPaused = false
+    }
+
+    func pauseAfterEmptyFrame(generation: UInt64) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  !self.isProjectorView,
+                  !self.continuesRenderingWhenEmpty,
+                  self.renderGeneration == generation else { return }
+            self.isPaused = true
+        }
+    }
 
     func setPreviewScale(_ scale: Double) {
-        previewScale = min(max(scale.isFinite ? scale : 1, 0.5), 1)
+        previewScale = min(max(scale.isFinite ? scale : 1, 0.25), 1)
         autoResizeDrawable = isProjectorView || previewScale >= 0.999
         updatePreviewDrawableSize()
     }
@@ -1078,6 +1422,7 @@ final class ProjectorOutputController: NSObject, ObservableObject, NSWindowDeleg
     private let session: RenderSession
     private var windowsByOutputID: [UUID: OpenOutput] = [:]
     private var openOrder: [UUID] = []
+    private var pendingPhysicalOutputIDs = Set<UUID>()
     private var outputAboveMenuBar = UserDefaults.standard.bool(forKey: "outputAboveMenuBar")
     private var outputFrameRate = UserDefaults.standard.object(forKey: "outputFrameRate") as? Int ?? 60
     private var preventsSleepWhileOpen = UserDefaults.standard.object(forKey: "preventSleepWhileOutputOpen") as? Bool ?? true
@@ -1154,6 +1499,78 @@ final class ProjectorOutputController: NSObject, ObservableObject, NSWindowDeleg
         }
     }
 
+    func reconcilePhysicalOutputs(with connectedScreens: [NSScreen]) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.reconcilePhysicalOutputs(with: connectedScreens) }
+            return
+        }
+
+        let screensByDisplayID = Dictionary(
+            connectedScreens.compactMap { screen -> (String, NSScreen)? in
+                guard let displayID = Self.displayID(for: screen) else { return nil }
+                return (displayID, screen)
+            },
+            uniquingKeysWith: { _, newest in newest }
+        )
+
+        for (outputID, openedOutput) in Array(windowsByOutputID) {
+            guard let savedOutput = session.outputs.first(where: { $0.id == outputID }) else {
+                close(outputID: outputID)
+                continue
+            }
+            guard let displayID = savedOutput.displayID else {
+                pendingPhysicalOutputIDs.remove(outputID)
+                if !openedOutput.isVirtual { close(outputID: outputID) }
+                continue
+            }
+            guard let screen = screensByDisplayID[displayID] else {
+                if openedOutput.isVirtual {
+                    pendingPhysicalOutputIDs.insert(outputID)
+                } else {
+                    pendingPhysicalOutputIDs.insert(outputID)
+                    close(outputID: outputID, preservingReopenIntent: true)
+                }
+                continue
+            }
+
+            pendingPhysicalOutputIDs.remove(outputID)
+            if openedOutput.isVirtual {
+                close(outputID: outputID)
+                open(on: screen, outputID: outputID)
+                continue
+            }
+            let width = Int(screen.frame.width * screen.backingScaleFactor)
+            let height = Int(screen.frame.height * screen.backingScaleFactor)
+            _ = session.ensurePhysicalOutput(
+                displayID: displayID,
+                name: screen.localizedName,
+                width: width,
+                height: height
+            )
+            let window = openedOutput.window
+            window.title = "ProMap Output — \(screen.localizedName)"
+            window.setFrame(screen.frame, display: true)
+            windowsByOutputID[outputID] = OpenOutput(
+                window: window,
+                title: screen.localizedName,
+                isVirtual: false
+            )
+        }
+
+        for outputID in Array(pendingPhysicalOutputIDs) {
+            guard let savedOutput = session.outputs.first(where: { $0.id == outputID }),
+                  let displayID = savedOutput.displayID,
+                  let screen = screensByDisplayID[displayID] else { continue }
+            pendingPhysicalOutputIDs.remove(outputID)
+            open(on: screen, outputID: outputID)
+        }
+    }
+
+    private static func displayID(for screen: NSScreen) -> String? {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        return (screen.deviceDescription[key] as? NSNumber)?.stringValue
+    }
+
     func open(on screen: NSScreen) {
         open(on: screen, outputID: ProjectionOutput.mainID)
     }
@@ -1180,6 +1597,7 @@ final class ProjectorOutputController: NSObject, ObservableObject, NSWindowDeleg
             outputID: outputID,
             frame: CGRect(origin: .zero, size: screen.frame.size),
             preferredFramesPerSecond: outputFrameRate,
+            isProjectorOutput: true,
             onClose: { [weak self] in self?.close(outputID: outputID) }
         )
         windowsByOutputID[outputID] = OpenOutput(window: outputWindow, title: screen.localizedName, isVirtual: false)
@@ -1201,6 +1619,9 @@ final class ProjectorOutputController: NSObject, ObservableObject, NSWindowDeleg
 
     func openVirtual(width: Int, height: Int, outputID: UUID) {
         close(outputID: outputID)
+        if session.outputs.first(where: { $0.id == outputID })?.displayID != nil {
+            pendingPhysicalOutputIDs.insert(outputID)
+        }
         let nominalSize = NSSize(width: width, height: height)
         let windowSize = NSSize(width: 960, height: 540)
         let outputWindow = NSWindow(
@@ -1251,6 +1672,11 @@ final class ProjectorOutputController: NSObject, ObservableObject, NSWindowDeleg
     }
 
     func close(outputID: UUID) {
+        close(outputID: outputID, preservingReopenIntent: false)
+    }
+
+    private func close(outputID: UUID, preservingReopenIntent: Bool) {
+        if !preservingReopenIntent { pendingPhysicalOutputIDs.remove(outputID) }
         guard let closingOutput = windowsByOutputID.removeValue(forKey: outputID) else { return }
         openOrder.removeAll { $0 == outputID }
         if let outputView = closingOutput.window.contentView as? MTKView {
@@ -1268,6 +1694,13 @@ final class ProjectorOutputController: NSObject, ObservableObject, NSWindowDeleg
         guard let closingWindow = notification.object as? NSWindow,
               let outputID = windowsByOutputID.first(where: { $0.value.window === closingWindow })?.key,
               let closingOutput = windowsByOutputID.removeValue(forKey: outputID) else { return }
+        if !closingOutput.isVirtual,
+           let displayID = session.outputs.first(where: { $0.id == outputID })?.displayID,
+           !NSScreen.screens.contains(where: { Self.displayID(for: $0) == displayID }) {
+            pendingPhysicalOutputIDs.insert(outputID)
+        } else {
+            pendingPhysicalOutputIDs.remove(outputID)
+        }
         if let outputView = closingOutput.window.contentView as? MTKView {
             renderer.releaseView(outputView)
         }

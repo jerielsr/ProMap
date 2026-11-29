@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 @main
 struct ProMapApp: App {
@@ -21,6 +22,12 @@ struct ProMapApp: App {
 }
 
 private struct ProMapCommands: Commands {
+    @AppStorage("shortcut.blackout") private var blackoutShortcutKey = "b"
+    @AppStorage("shortcut.freeze") private var freezeShortcutKey = "f"
+    @AppStorage("shortcut.take") private var takeShortcutKey = "t"
+    @AppStorage("shortcut.previousCue") private var previousCueShortcutKey = "p"
+    @AppStorage("shortcut.nextCue") private var nextCueShortcutKey = "n"
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("Capture Current Scene") { post(.captureScene) }
@@ -39,13 +46,18 @@ private struct ProMapCommands: Commands {
         }
         CommandMenu("Playback") {
             Button("Take Preview to Program") { post(.takePreview) }
+                .keyboardShortcut(KeyEquivalent(takeShortcutKey.first ?? "t"), modifiers: [.command, .option])
             Button("Previous Cue") { post(.previousCue) }
+                .keyboardShortcut(KeyEquivalent(previousCueShortcutKey.first ?? "p"), modifiers: [.command, .option])
             Button("Next Cue") { post(.nextCue) }
+                .keyboardShortcut(KeyEquivalent(nextCueShortcutKey.first ?? "n"), modifiers: [.command, .option])
             Button("Capture Current Scene") { post(.captureScene) }
         }
         CommandMenu("Output") {
             Button("Toggle Blackout") { post(.toggleBlackout) }
+                .keyboardShortcut(KeyEquivalent(blackoutShortcutKey.first ?? "b"), modifiers: [.command, .option])
             Button("Freeze / Unfreeze Output") { post(.toggleFreeze) }
+                .keyboardShortcut(KeyEquivalent(freezeShortcutKey.first ?? "f"), modifiers: [.command, .option])
         }
     }
 
@@ -90,8 +102,13 @@ private struct OutputSettingsView: View {
     @StateObject private var syphonOutputService = SyphonOutputService.shared
     @AppStorage("outputAboveMenuBar") private var outputAboveMenuBar = false
     @AppStorage("outputFrameRate") private var outputFrameRate = 30
-    @AppStorage("previewFrameRate") private var previewFrameRate = 10
-    @AppStorage("previewRenderScale") private var previewRenderScale = 0.5
+    @AppStorage("previewFrameRate") private var previewFrameRate = 5
+    @AppStorage("previewRenderScale") private var previewRenderScale = 0.25
+    @AppStorage("livePreviewQuality") private var livePreviewQuality = "low"
+    @AppStorage("maximumVisibleSurfaces") private var maximumVisibleSurfaces = 2
+    @AppStorage("maximumActiveLayers") private var maximumActiveLayers = 2
+    @AppStorage("visualEffectsEnabled") private var visualEffectsEnabled = false
+    @AppStorage("autosaveIntervalSeconds") private var autosaveIntervalSeconds = 30
     @AppStorage("performanceProfile") private var performanceProfile = "performance"
     @AppStorage("sceneTransitionDuration") private var sceneTransitionDuration = 0.35
     @AppStorage("masterAudioVolume") private var masterAudioVolume = 1.0
@@ -111,14 +128,24 @@ private struct OutputSettingsView: View {
     @AppStorage("ndiOutputSourceName") private var ndiOutputSourceName = "ProMap Program"
     @AppStorage("ndiReceiveBandwidth") private var ndiReceiveBandwidth = "full"
     @AppStorage("ndiFallbackMode") private var ndiFallbackMode = "black"
+    @AppStorage("ndiFallbackMediaPath") private var ndiFallbackMediaPath = ""
     @AppStorage("launchInBlackout") private var launchInBlackout = false
     @AppStorage("preventSleepWhileOutputOpen") private var preventSleepWhileOutputOpen = true
     @AppStorage("mappingLockedForLive") private var mappingLockedForLive = false
     @AppStorage("operatorModeEnabled") private var operatorModeEnabled = false
+    @AppStorage("defaultWorkspaceArea") private var defaultWorkspaceArea = "last"
+    @AppStorage("workspaceMediaPanelWidth") private var workspaceMediaPanelWidth = 276.0
+    @AppStorage("workspaceLayersPanelWidth") private var workspaceLayersPanelWidth = 310.0
+    @AppStorage("shortcut.blackout") private var blackoutShortcutKey = "b"
+    @AppStorage("shortcut.freeze") private var freezeShortcutKey = "f"
+    @AppStorage("shortcut.take") private var takeShortcutKey = "t"
+    @AppStorage("shortcut.previousCue") private var previousCueShortcutKey = "p"
+    @AppStorage("shortcut.nextCue") private var nextCueShortcutKey = "n"
     @State private var audioOutputDevices = AudioOutputDevice.availableDevices()
     @State private var manualNDIName = ""
     @State private var manualNDIAddress = ""
     @State private var manualNDIMessage: String?
+    @State private var ndiFallbackMediaMessage: String?
 
     var body: some View {
         TabView {
@@ -154,9 +181,64 @@ private struct OutputSettingsView: View {
 
     private var generalPage: some View {
         settingsPage(
-            title: "Output & Playback",
-            detail: "Set output performance and how recalled cues transition."
+            title: "Workspace & Output",
+            detail: "Choose where ProMap opens, tune the editor layout and set output performance."
         ) {
+            settingsCard {
+                Picker("Startup workspace", selection: $defaultWorkspaceArea) {
+                    Text("Last Used").tag("last")
+                    Text("Live Editor").tag("live")
+                    Text("Playback").tag("scenes")
+                    Text("Diagnostics").tag("diagnostics")
+                }
+                settingsHint("Last Used remembers the most recent workspace. Operator Mode always opens Playback.")
+            }
+            settingsCard {
+                HStack {
+                    Label("Autosave interval", systemImage: "arrow.clockwise")
+                    Spacer()
+                    Text(autosaveIntervalLabel)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: autosaveIntervalBinding, in: 15...300, step: 15)
+                HStack {
+                    Text("15 sec")
+                    Spacer()
+                    Text("5 min")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                settingsHint("ProMap also saves two seconds after show changes settle. Autosaves keep the previous valid recovery copy.")
+            }
+            settingsCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Media Library panel")
+                        Spacer()
+                        Text("\(Int(workspaceMediaPanelWidth)) pt")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $workspaceMediaPanelWidth, in: 220...360, step: 4)
+                    HStack {
+                        Text("Composition panel")
+                        Spacer()
+                        Text("\(Int(workspaceLayersPanelWidth)) pt")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $workspaceLayersPanelWidth, in: 250...420, step: 4)
+                    HStack {
+                        settingsHint("Drag the dividers in Live Editor for quick resizing.")
+                        Spacer()
+                        Button("Reset") {
+                            workspaceMediaPanelWidth = 276
+                            workspaceLayersPanelWidth = 310
+                        }
+                    }
+                }
+            }
             settingsCard {
                 Toggle("Keep output above the macOS menu bar", isOn: $outputAboveMenuBar)
                 settingsHint("Use this for a clean physical projector surface. Virtual preview windows stay at normal level so operator controls remain available.")
@@ -168,28 +250,51 @@ private struct OutputSettingsView: View {
                     Text("Full Detail").tag("detail")
                     Text("Custom").tag("custom")
                 }
-                settingsHint("Profiles adjust projector frame rate and in-app preview refresh and resolution. They do not change the projector canvas or saved mapping coordinates.")
+                settingsHint("Profiles adjust projector frame rate and editor preview quality. The projector output always renders at its full display resolution.")
                 Picker("Projector output frame rate", selection: outputFrameRateBinding) {
                     ForEach([24, 25, 30, 50, 60], id: \.self) { rate in
                         Text("\(rate) fps").tag(rate)
                     }
                 }
                 settingsHint("Lower rates reduce rendering load on older Macs. Choose 30 fps for a lighter live setup or 60 fps when your Mac and projector can sustain it.")
-                Picker("Editor and monitor preview rate", selection: previewFrameRateBinding) {
-                    ForEach([5, 10, 15, 30], id: \.self) { rate in
-                        Text("\(rate) fps").tag(rate)
+                Picker("Live preview quality", selection: livePreviewQualityBinding) {
+                    Text("Off · lowest load").tag("off")
+                    Text("Low · 5 fps · 25%").tag("low")
+                    Text("Balanced · 10 fps · 50%").tag("balanced")
+                    Text("High · 15 fps · 75%").tag("high")
+                    Text("Custom").tag("custom")
+                }
+                settingsHint("Off removes the editor, Program and Playback preview renderers. Mapping handles remain available. Projector outputs are unchanged.")
+                if livePreviewQuality == "custom" {
+                    Picker("Preview frame rate", selection: previewFrameRateBinding) {
+                        ForEach([5, 10, 15, 30], id: \.self) { rate in
+                            Text("\(rate) fps").tag(rate)
+                        }
+                    }
+                    HStack {
+                        Text("Preview resolution")
+                        Spacer()
+                        Text("\(Int(previewRenderScale * 100))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: previewRenderScaleBinding, in: 0.25...1, step: 0.25)
+                    settingsHint("These controls affect in-app previews only. Output windows remain full resolution.")
+                }
+                Picker("Maximum visible surfaces per output", selection: $maximumVisibleSurfaces) {
+                    ForEach([1, 2, 4, 8], id: \.self) { count in
+                        Text("\(count)").tag(count)
                     }
                 }
-                settingsHint("This only changes in-app previews. Keep it low during a service to leave more GPU time for projector outputs.")
-                HStack {
-                    Text("Preview render resolution")
-                    Spacer()
-                    Text("\(Int(previewRenderScale * 100))%")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                Picker("Maximum active layers", selection: $maximumActiveLayers) {
+                    ForEach([1, 2, 4, 8], id: \.self) { count in
+                        Text("\(count)").tag(count)
+                    }
                 }
-                Slider(value: previewRenderScaleBinding, in: 0.5...1, step: 0.25)
-                settingsHint("This scales editor and monitor Metal canvases only. Physical and virtual projector outputs remain full resolution.")
+                settingsHint("Limits rendered surfaces per output and active layers per composition. ProMap keeps the most recently added visible surfaces and the topmost active layers within those limits. Two surfaces and two layers cover a cross and ceiling setup with two sources.")
+                Toggle("Enable visual effects and color correction", isOn: $visualEffectsEnabled)
+                settingsHint("Off skips stored effect stacks and color correction while preserving their saved settings. Polygon masks and four-corner keystone stay active.")
+                settingsHint("Keep optional I/O off when unused. NDI, Syphon, HTTP/OSC and MIDI have switches in their own settings pages. Turning off NDI or Syphon discovery stops browsing; already-added live sources keep receiving until removed from Clip Grid.")
             }
             settingsCard {
                 VStack(alignment: .leading, spacing: 9) {
@@ -251,16 +356,13 @@ private struct OutputSettingsView: View {
                 switch profile {
                 case "performance":
                     outputFrameRate = 30
-                    previewFrameRate = 10
-                    previewRenderScale = 0.5
+                    livePreviewQuality = "low"
                 case "balanced":
-                    outputFrameRate = 60
-                    previewFrameRate = 15
-                    previewRenderScale = 0.75
+                    outputFrameRate = 30
+                    livePreviewQuality = "balanced"
                 case "detail":
                     outputFrameRate = 60
-                    previewFrameRate = 30
-                    previewRenderScale = 1
+                    livePreviewQuality = "high"
                 default:
                     break
                 }
@@ -278,15 +380,52 @@ private struct OutputSettingsView: View {
     private var previewFrameRateBinding: Binding<Int> {
         Binding(
             get: { previewFrameRate },
-            set: { previewFrameRate = $0; performanceProfile = "custom" }
+            set: { previewFrameRate = $0; livePreviewQuality = "custom"; performanceProfile = "custom" }
         )
     }
 
     private var previewRenderScaleBinding: Binding<Double> {
         Binding(
             get: { previewRenderScale },
-            set: { previewRenderScale = $0; performanceProfile = "custom" }
+            set: { previewRenderScale = $0; livePreviewQuality = "custom"; performanceProfile = "custom" }
         )
+    }
+
+    private var livePreviewQualityBinding: Binding<String> {
+        Binding(
+            get: { livePreviewQuality },
+            set: { quality in
+                livePreviewQuality = quality
+                performanceProfile = "custom"
+                switch quality {
+                case "low":
+                    previewFrameRate = 5
+                    previewRenderScale = 0.25
+                case "balanced":
+                    previewFrameRate = 10
+                    previewRenderScale = 0.5
+                case "high":
+                    previewFrameRate = 15
+                    previewRenderScale = 0.75
+                default:
+                    break
+                }
+            }
+        )
+    }
+
+    private var autosaveIntervalBinding: Binding<Double> {
+        Binding(
+            get: { Double(min(max(autosaveIntervalSeconds, 15), 300)) },
+            set: { autosaveIntervalSeconds = Int($0.rounded()) }
+        )
+    }
+
+    private var autosaveIntervalLabel: String {
+        let seconds = min(max(autosaveIntervalSeconds, 15), 300)
+        return seconds.isMultiple(of: 60)
+            ? "\(seconds / 60) min"
+            : (seconds < 60 ? "\(seconds) sec" : "\(seconds / 60) min \(seconds % 60) sec")
     }
 
     private var ndiPage: some View {
@@ -317,7 +456,41 @@ private struct OutputSettingsView: View {
                         Text(option.title).tag(option.rawValue)
                     }
                 }
-                settingsHint("These defaults apply to new NDI clips. Hold last frame keeps the final picture visible while the source reconnects.")
+                if ndiFallbackMode == NDIFallbackMode.fallbackMedia.rawValue {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(ndiFallbackMediaPath.isEmpty
+                                 ? "No fallback media selected"
+                                 : URL(fileURLWithPath: ndiFallbackMediaPath).lastPathComponent)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if let ndiFallbackMediaMessage {
+                                Text(ndiFallbackMediaMessage)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if ndiFallbackMediaPath.isEmpty {
+                                Text("Choose a still image or a video clip.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if !FileManager.default.fileExists(atPath: ndiFallbackMediaPath) {
+                                Text("This saved file could not be found.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        Spacer()
+                        Button("Choose Media…", action: chooseNDIFallbackMedia)
+                        if !ndiFallbackMediaPath.isEmpty {
+                            Button("Clear") {
+                                ndiFallbackMediaPath = ""
+                                ndiFallbackMediaMessage = "Fallback media cleared."
+                            }
+                        }
+                    }
+                    settingsHint("Fallback video plays muted and loops while the NDI source is offline. ProMap switches back to the live feed when it reconnects. This preference applies to NDI sources added or restored after you choose it.")
+                } else {
+                    settingsHint("These defaults apply to new NDI clips. Hold last frame keeps the final picture visible while the source reconnects.")
+                }
             }
             settingsCard {
                 Text("Connect to a source manually")
@@ -603,11 +776,70 @@ private struct OutputSettingsView: View {
                 settingsHint("Opens directly to Scenes and hides the Live Editor tab. Turn this off to return to mapping and media setup.")
             }
             settingsCard {
-                Label("Emergency blackout", systemImage: "lightbulb.slash.fill")
-                    .font(.headline)
-                settingsHint("Press ⌥⌘B in the main ProMap window to toggle master blackout at any time.")
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Keyboard shortcuts", systemImage: "keyboard")
+                        .font(.headline)
+                    shortcutKeyRow("Emergency blackout", key: $blackoutShortcutKey)
+                    shortcutKeyRow("Freeze output", key: $freezeShortcutKey)
+                    shortcutKeyRow("Take preview", key: $takeShortcutKey)
+                    shortcutKeyRow("Previous cue", key: $previousCueShortcutKey)
+                    shortcutKeyRow("Next cue", key: $nextCueShortcutKey)
+                    settingsHint("Hold ⌘⌥ and press the selected letter. Keys must be unique; changes apply to the ProMap menu shortcuts immediately.")
+                }
+                .onChange(of: blackoutShortcutKey) { value in
+                    blackoutShortcutKey = normalizedShortcutKey(value, fallback: "b", excluding: [freezeShortcutKey, takeShortcutKey, previousCueShortcutKey, nextCueShortcutKey])
+                }
+                .onChange(of: freezeShortcutKey) { value in
+                    freezeShortcutKey = normalizedShortcutKey(value, fallback: "f", excluding: [blackoutShortcutKey, takeShortcutKey, previousCueShortcutKey, nextCueShortcutKey])
+                }
+                .onChange(of: takeShortcutKey) { value in
+                    takeShortcutKey = normalizedShortcutKey(value, fallback: "t", excluding: [blackoutShortcutKey, freezeShortcutKey, previousCueShortcutKey, nextCueShortcutKey])
+                }
+                .onChange(of: previousCueShortcutKey) { value in
+                    previousCueShortcutKey = normalizedShortcutKey(value, fallback: "p", excluding: [blackoutShortcutKey, freezeShortcutKey, takeShortcutKey, nextCueShortcutKey])
+                }
+                .onChange(of: nextCueShortcutKey) { value in
+                    nextCueShortcutKey = normalizedShortcutKey(value, fallback: "n", excluding: [blackoutShortcutKey, freezeShortcutKey, takeShortcutKey, previousCueShortcutKey])
+                }
             }
         }
+    }
+
+    private func shortcutKeyRow(_ title: String, key: Binding<String>) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+            Spacer()
+            Text("⌘⌥")
+                .font(.system(.body, design: .monospaced))
+                .foregroundStyle(.secondary)
+            TextField("Key", text: key)
+                .textCase(.uppercase)
+                .multilineTextAlignment(.center)
+                .frame(width: 48)
+                .textFieldStyle(.roundedBorder)
+                .help("Choose one unique letter from A to Z")
+        }
+    }
+
+    private func normalizedShortcutKey(_ value: String, fallback: String, excluding: [String]) -> String {
+        let allowedLetters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz")
+        guard let letter = value.lowercased().unicodeScalars.first(where: allowedLetters.contains) else {
+            return fallback
+        }
+        let candidate = String(letter)
+        return excluding.contains(candidate) ? fallback : candidate
+    }
+
+    private func chooseNDIFallbackMedia() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose NDI Disconnect Fallback"
+        panel.allowedContentTypes = MediaSource.supportedExtensions.compactMap { UTType(filenameExtension: $0) }
+        panel.allowsMultipleSelection = false
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        ndiFallbackMediaPath = url.path
+        ndiFallbackMediaMessage = "Saved. New NDI sources will use this file when offline."
     }
 
     private func settingsPage<Content: View>(

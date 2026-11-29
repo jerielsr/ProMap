@@ -233,13 +233,15 @@ struct CapturedVideoFrame {
     let width: Int
     let height: Int
     let framesPerSecond: Double?
+    let hasAlpha: Bool
 
-    init(pixelBuffer: CVPixelBuffer, sequence: UInt64, framesPerSecond: Double? = nil) {
+    init(pixelBuffer: CVPixelBuffer, sequence: UInt64, framesPerSecond: Double? = nil, hasAlpha: Bool = true) {
         self.pixelBuffer = pixelBuffer
         self.sequence = sequence
         width = CVPixelBufferGetWidth(pixelBuffer)
         height = CVPixelBufferGetHeight(pixelBuffer)
         self.framesPerSecond = framesPerSecond.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        self.hasAlpha = hasAlpha
     }
 }
 
@@ -415,6 +417,7 @@ final class MediaSource: ObservableObject, Identifiable {
     let syphonSourceName: String?
     private let syphonSourceReference: String?
     let ndiFallbackMode: NDIFallbackMode?
+    private(set) var ndiFallbackMediaSource: MediaSource?
     @Published private(set) var generator: VisualGenerator?
     private(set) var captureDevice: AVCaptureDevice?
     private(set) var captureFormatOptions: [CaptureFormatOption]
@@ -424,6 +427,7 @@ final class MediaSource: ObservableObject, Identifiable {
 
     @Published private(set) var isPlaying = false
     @Published private(set) var isLooping = false
+    @Published private(set) var playbackRange = VideoPlaybackRange()
     @Published private(set) var playbackTimeSeconds = 0.0
     @Published private(set) var playbackDurationSeconds = 0.0
     @Published private(set) var playbackRate = 1.0
@@ -437,6 +441,7 @@ final class MediaSource: ObservableObject, Identifiable {
     private var localVideoAudioTap: LocalVideoAudioTap?
     private var playbackEndObserver: NSObjectProtocol?
     private var playbackProgressObserver: Any?
+    private var isHandlingPlaybackBoundary = false
     @Published private(set) var isCaptureConnected = true
     @Published private(set) var captureFormatLabel = "Device Default"
     @Published private(set) var capturePreviewImage: NSImage?
@@ -457,6 +462,9 @@ final class MediaSource: ObservableObject, Identifiable {
         return Self.captureReference(forDeviceID: captureDeviceID)
     }
     var latestCaptureFrame: CapturedVideoFrame? { captureFrameStore?.snapshot() ?? ndiReceiver?.snapshot() ?? syphonReceiver?.snapshot() }
+    var isShowingNDIFallbackMedia: Bool {
+        kind == .ndi && !isCaptureConnected && ndiFallbackMode == .fallbackMedia && ndiFallbackMediaSource != nil
+    }
     var liveInputMetadata: String {
         guard let frame = latestCaptureFrame else { return isCaptureConnected ? "Waiting for video" : "No signal" }
         let size = "\(frame.width) × \(frame.height)"
@@ -551,6 +559,10 @@ final class MediaSource: ObservableObject, Identifiable {
             ndiReceiver = nil
             syphonReceiver = nil
             isLooping = UserDefaults.standard.bool(forKey: Self.videoLoopPreferenceKey(for: url))
+            if let rangeData = UserDefaults.standard.data(forKey: Self.videoPlaybackRangePreferenceKey(for: url)),
+               let savedRange = try? JSONDecoder().decode(VideoPlaybackRange.self, from: rangeData) {
+                playbackRange = savedRange
+            }
             let savedPlaybackRate = UserDefaults.standard.object(forKey: Self.videoPlaybackRatePreferenceKey(for: url)) as? Double ?? 1
             playbackRate = min(max(savedPlaybackRate.isFinite ? savedPlaybackRate : 1, 0.25), 2)
             playbackEndObserver = NotificationCenter.default.addObserver(
@@ -558,16 +570,9 @@ final class MediaSource: ObservableObject, Identifiable {
                 object: item,
                 queue: .main
             ) { [weak self] _ in
-                guard let self, let player = self.player else { return }
+                guard let self, self.player != nil else { return }
                 guard self.isPlaying else { return }
-                guard self.isLooping else { self.finishPlayback(); return }
-                player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                    guard let self, finished else { return }
-                    guard self.isPlaying else { return }
-                    guard self.isLooping else { self.finishPlayback(); return }
-                    self.playbackTimeSeconds = 0
-                    player.playImmediately(atRate: Float(self.playbackRate))
-                }
+                self.handlePlaybackBoundary()
             }
             item.asset.loadValuesAsynchronously(forKeys: ["duration"]) { [weak self, weak item] in
                 guard let self, let item else { return }
@@ -575,7 +580,10 @@ final class MediaSource: ObservableObject, Identifiable {
                 guard item.asset.statusOfValue(forKey: "duration", error: &error) == .loaded else { return }
                 let duration = item.duration.seconds
                 guard duration.isFinite, duration > 0 else { return }
-                DispatchQueue.main.async { self.playbackDurationSeconds = duration }
+                DispatchQueue.main.async {
+                    self.playbackDurationSeconds = duration
+                    self.setPlaybackRange(self.playbackRange.clamped(to: duration))
+                }
             }
             if monitorLocalVideoAudio {
                 let savedDelay = min(max(UserDefaults.standard.double(forKey: delayKey), 0), 500)
@@ -659,6 +667,19 @@ final class MediaSource: ObservableObject, Identifiable {
             rawValue: UserDefaults.standard.string(forKey: "ndiFallbackMode") ?? "black"
         ) ?? .black
         ndiFallbackMode = fallbackMode
+        if fallbackMode == .fallbackMedia,
+           let path = UserDefaults.standard.string(forKey: "ndiFallbackMediaPath"),
+           !path.isEmpty,
+           Self.supportedExtensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased()),
+           FileManager.default.fileExists(atPath: path) {
+            let fallbackSource = try? MediaSource(url: URL(fileURLWithPath: path), monitorLocalVideoAudio: false)
+            ndiFallbackMediaSource = fallbackSource
+            fallbackSource?.setLooping(true, persistPreference: false)
+            fallbackSource?.setPlaybackRate(1, persistPreference: false)
+            fallbackSource?.setPlaybackRange(VideoPlaybackRange(), persistPreference: false)
+        } else {
+            ndiFallbackMediaSource = nil
+        }
         generator = nil
         captureDevice = nil
         captureFormatOptions = []
@@ -683,8 +704,10 @@ final class MediaSource: ObservableObject, Identifiable {
         receiver.statusHandler = { [weak self] isConnected in
             guard let self else { return }
             self.isCaptureConnected = isConnected
+            self.ndiFallbackMediaSource?.setFallbackPlaybackActive(!isConnected && fallbackMode == .fallbackMedia)
             if !isConnected && fallbackMode == .black { self.capturePreviewImage = nil }
         }
+        ndiFallbackMediaSource?.setFallbackPlaybackActive(true)
     }
 
     init(syphonSource: SyphonSourceDescriptor, device: MTLDevice) throws {
@@ -768,11 +791,14 @@ final class MediaSource: ObservableObject, Identifiable {
         } else {
             isPlaying = true
             let currentTime = player.currentTime().seconds
-            let duration = player.currentItem?.duration.seconds ?? 0
-            if currentTime.isFinite, duration.isFinite, duration > 0, currentTime >= duration - 0.05 {
-                player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            let outPoint = playbackOutPointSeconds
+            let startsOutsideRange = !currentTime.isFinite
+                || currentTime < playbackRange.inPoint - 0.05
+                || (outPoint > 0 && currentTime >= outPoint - 0.05)
+            if startsOutsideRange {
+                player.seek(to: CMTime(seconds: playbackRange.inPoint, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
                     guard let self, finished, self.isPlaying else { return }
-                    self.playbackTimeSeconds = 0
+                    self.playbackTimeSeconds = self.playbackRange.inPoint
                     player.playImmediately(atRate: Float(self.playbackRate))
                 }
             } else {
@@ -790,6 +816,64 @@ final class MediaSource: ObservableObject, Identifiable {
         }
     }
 
+    func setFallbackPlaybackActive(_ active: Bool) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.setFallbackPlaybackActive(active) }
+            return
+        }
+        guard kind == .video, let player, isPlaying != active else { return }
+        if active {
+            setLooping(true, persistPreference: false)
+            togglePlayback()
+        } else {
+            player.pause()
+            isPlaying = false
+            playbackTimeSeconds = max(player.currentTime().seconds, 0)
+            stopPlaybackProgressObservation()
+        }
+    }
+
+    var playbackOutPointSeconds: Double { playbackRange.outPoint ?? playbackDurationSeconds }
+
+    func setPlaybackInPoint(_ seconds: Double) {
+        guard kind == .video, seconds.isFinite else { return }
+        let minimumGap = 1.0 / 600.0
+        let currentOutPoint = playbackRange.outPoint
+        let upperBound = currentOutPoint ?? (playbackDurationSeconds > 0 ? playbackDurationSeconds : seconds + minimumGap)
+        let inPoint = min(max(seconds, 0), max(upperBound - minimumGap, 0))
+        setPlaybackRange(VideoPlaybackRange(inPoint: inPoint, outPoint: currentOutPoint))
+    }
+
+    func setPlaybackOutPoint(_ seconds: Double) {
+        guard kind == .video, seconds.isFinite else { return }
+        let minimumGap = 1.0 / 600.0
+        let start = playbackRange.inPoint
+        let duration = playbackDurationSeconds
+        var outPoint = max(seconds, start + minimumGap)
+        if duration > 0 { outPoint = min(outPoint, duration) }
+        let storedOutPoint = duration > 0 && outPoint >= duration - 0.0001 ? nil : outPoint
+        setPlaybackRange(VideoPlaybackRange(inPoint: start, outPoint: storedOutPoint))
+    }
+
+    func resetPlaybackRange() {
+        setPlaybackRange(VideoPlaybackRange())
+    }
+
+    func setPlaybackRange(_ range: VideoPlaybackRange, persistPreference: Bool = true) {
+        guard kind == .video else { return }
+        let bounded = range.clamped(to: playbackDurationSeconds)
+        guard playbackRange != bounded else { return }
+        playbackRange = bounded
+        if persistPreference, let data = try? JSONEncoder().encode(bounded) {
+            UserDefaults.standard.set(data, forKey: Self.videoPlaybackRangePreferenceKey(for: url))
+        }
+        let currentTime = player?.currentTime().seconds ?? playbackTimeSeconds
+        let outPoint = playbackOutPointSeconds
+        if !currentTime.isFinite || currentTime < bounded.inPoint || (outPoint > 0 && currentTime >= outPoint) {
+            seekPlayback(to: bounded.inPoint)
+        }
+    }
+
     func setPlaybackRate(_ rate: Double, persistPreference: Bool = true) {
         guard kind == .video else { return }
         let bounded = min(max(rate.isFinite ? rate : 1, 0.25), 2)
@@ -803,8 +887,8 @@ final class MediaSource: ObservableObject, Identifiable {
 
     func seekPlayback(to seconds: Double) {
         guard kind == .video, let player, seconds.isFinite else { return }
-        let upperBound = playbackDurationSeconds > 0 ? playbackDurationSeconds : max(seconds, 0)
-        let bounded = min(max(seconds, 0), upperBound)
+        let upperBound = playbackOutPointSeconds > 0 ? playbackOutPointSeconds : max(seconds, playbackRange.inPoint)
+        let bounded = min(max(seconds, playbackRange.inPoint), upperBound)
         playbackTimeSeconds = bounded
         player.seek(
             to: CMTime(seconds: bounded, preferredTimescale: 600),
@@ -822,9 +906,9 @@ final class MediaSource: ObservableObject, Identifiable {
 
     func stop() {
         player?.pause()
-        player?.seek(to: .zero)
+        player?.seek(to: CMTime(seconds: playbackRange.inPoint, preferredTimescale: 600))
         isPlaying = false
-        playbackTimeSeconds = 0
+        playbackTimeSeconds = playbackRange.inPoint
         stopPlaybackProgressObservation()
     }
 
@@ -832,12 +916,14 @@ final class MediaSource: ObservableObject, Identifiable {
         isPlaying: Bool,
         at seconds: Double,
         isLooping: Bool? = nil,
-        playbackRate: Double? = nil
+        playbackRate: Double? = nil,
+        playbackRange: VideoPlaybackRange? = nil
     ) -> MediaSource? {
         guard kind == .video, let copy = try? MediaSource(url: url, monitorLocalVideoAudio: false) else { return nil }
         copy.restoreAudio(isMuted: true, volume: 0)
         copy.setLooping(isLooping ?? self.isLooping, persistPreference: false)
         copy.setPlaybackRate(playbackRate ?? self.playbackRate, persistPreference: false)
+        copy.setPlaybackRange(playbackRange ?? self.playbackRange, persistPreference: false)
         copy.restorePlayback(isPlaying: isPlaying, at: seconds)
         return copy
     }
@@ -922,6 +1008,10 @@ final class MediaSource: ObservableObject, Identifiable {
         "videoPlayback.rate.\(Data(url.standardizedFileURL.path.utf8).base64EncodedString())"
     }
 
+    private static func videoPlaybackRangePreferenceKey(for url: URL) -> String {
+        "videoPlayback.range.\(Data(url.standardizedFileURL.path.utf8).base64EncodedString())"
+    }
+
     private func startPlaybackProgressObservation() {
         guard playbackProgressObserver == nil, let player else { return }
         playbackProgressObserver = player.addPeriodicTimeObserver(
@@ -930,9 +1020,14 @@ final class MediaSource: ObservableObject, Identifiable {
         ) { [weak self] time in
             guard let self, let player = self.player else { return }
             let seconds = time.seconds
-            if seconds.isFinite { self.playbackTimeSeconds = max(seconds, 0) }
             let duration = player.currentItem?.duration.seconds ?? 0
             if duration.isFinite, duration > 0 { self.playbackDurationSeconds = duration }
+            guard seconds.isFinite else { return }
+            if self.playbackOutPointSeconds > 0, seconds >= self.playbackOutPointSeconds - 0.03 {
+                self.handlePlaybackBoundary()
+            } else {
+                self.playbackTimeSeconds = max(seconds, self.playbackRange.inPoint)
+            }
         }
     }
 
@@ -942,10 +1037,32 @@ final class MediaSource: ObservableObject, Identifiable {
         self.playbackProgressObserver = nil
     }
 
+    private func handlePlaybackBoundary() {
+        guard !isHandlingPlaybackBoundary, let player else { return }
+        isHandlingPlaybackBoundary = true
+        if isLooping {
+            let inPoint = playbackRange.inPoint
+            player.seek(to: CMTime(seconds: inPoint, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                guard let self else { return }
+                self.isHandlingPlaybackBoundary = false
+                guard finished, self.isPlaying, self.isLooping else { return }
+                self.playbackTimeSeconds = inPoint
+                player.playImmediately(atRate: Float(self.playbackRate))
+            }
+        } else {
+            let outPoint = playbackOutPointSeconds
+            player.pause()
+            isPlaying = false
+            if outPoint > 0 { playbackTimeSeconds = outPoint }
+            isHandlingPlaybackBoundary = false
+            stopPlaybackProgressObservation()
+        }
+    }
+
     private func finishPlayback() {
         isPlaying = false
         if playbackDurationSeconds.isFinite, playbackDurationSeconds > 0 {
-            playbackTimeSeconds = playbackDurationSeconds
+            playbackTimeSeconds = playbackOutPointSeconds
         }
         stopPlaybackProgressObservation()
     }
@@ -992,7 +1109,7 @@ final class MediaSource: ObservableObject, Identifiable {
     }
 
     func refreshCapturePreview() {
-        guard kind == .capture || kind == .ndi || kind == .syphon else { return }
+        guard kind == .capture || kind == .syphon else { return }
         let mayShowHeldFrame = kind == .ndi && ndiFallbackMode == .holdLastFrame
         guard (isCaptureConnected || mayShowHeldFrame), let capturedFrame = latestCaptureFrame else {
             if capturePreviewImage != nil {
@@ -1094,6 +1211,7 @@ final class MediaSource: ObservableObject, Identifiable {
 
     func stopCapture() {
         ndiReceiver?.stop()
+        ndiFallbackMediaSource?.setFallbackPlaybackActive(false)
         syphonReceiver?.stop()
         if let captureSession {
             DispatchQueue.global(qos: .utility).async {
@@ -1104,10 +1222,15 @@ final class MediaSource: ObservableObject, Identifiable {
 
     func restorePlayback(isPlaying: Bool, at seconds: Double) {
         guard let player else { return }
-        let position = max(seconds.isFinite ? seconds : 0, 0)
-        playbackTimeSeconds = position
         let duration = player.currentItem?.duration.seconds ?? 0
-        if duration.isFinite, duration > 0 { playbackDurationSeconds = duration }
+        if duration.isFinite, duration > 0 {
+            playbackDurationSeconds = duration
+            playbackRange = playbackRange.clamped(to: duration)
+        }
+        let requestedPosition = max(seconds.isFinite ? seconds : 0, playbackRange.inPoint)
+        let upperBound = playbackRange.outPoint ?? (duration.isFinite && duration > 0 ? duration : requestedPosition)
+        let position = min(requestedPosition, max(upperBound, playbackRange.inPoint))
+        playbackTimeSeconds = position
         self.isPlaying = isPlaying
         if isPlaying { startPlaybackProgressObservation() } else { stopPlaybackProgressObservation() }
         player.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
@@ -1440,6 +1563,7 @@ struct RenderLayer: Identifiable {
     var isSolo: Bool
     var isLocked: Bool
     var opacity: Double
+    var groupName: String?
     var contentTransform: SurfaceContentTransform?
     var effectStack: [SurfaceEffect]?
 
@@ -1451,6 +1575,7 @@ struct RenderLayer: Identifiable {
         isSolo: Bool = false,
         isLocked: Bool = false,
         opacity: Double = 1,
+        groupName: String? = nil,
         contentTransform: SurfaceContentTransform? = nil,
         effectStack: [SurfaceEffect]? = nil
     ) {
@@ -1461,6 +1586,8 @@ struct RenderLayer: Identifiable {
         self.isSolo = isSolo
         self.isLocked = isLocked
         self.opacity = min(max(opacity, 0), 1)
+        let cleanedGroupName = groupName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.groupName = cleanedGroupName.flatMap { $0.isEmpty ? nil : String($0.prefix(80)) }
         self.contentTransform = contentTransform?.sanitized()
         self.effectStack = effectStack?.prefix(SurfaceEffect.maximumStackSize).map { $0.sanitized() }
     }
@@ -1472,7 +1599,7 @@ struct RenderLayer: Identifiable {
 
     var savedState: SavedLayerState {
         let currentTime = source.player?.currentTime().seconds ?? 0
-        return SavedLayerState(
+        var state = SavedLayerState(
             id: id,
             sourcePath: source.reference,
             layerName: name,
@@ -1480,28 +1607,69 @@ struct RenderLayer: Identifiable {
             isSolo: isSolo,
             isLocked: isLocked,
             opacity: opacity,
+            groupName: groupName,
             contentTransform: contentTransform,
             isPlaying: source.isPlaying,
             playbackTime: currentTime.isFinite ? max(currentTime, 0) : 0,
             playbackRate: source.kind == .video ? source.playbackRate : nil,
-            effectStack: effectStack,
             isAudioMuted: source.isAudioMuted,
             audioVolume: source.audioVolume,
             audioDelayMilliseconds: source.kind == .ndi || source.kind == .video ? source.audioDelayMilliseconds : nil,
             isLooping: source.kind == .video ? source.isLooping : nil
         )
+        state.effectStack = effectStack?.prefix(SurfaceEffect.maximumStackSize).map { $0.sanitized() }
+        state.playbackRange = source.kind == .video ? source.playbackRange : nil
+        return state
+    }
+}
+
+struct RenderSurface {
+    let id: UUID
+    let outputID: UUID?
+    let corners: [NormalizedPoint]
+    let maskPoints: [NormalizedPoint]
+    let sourcePath: String?
+    let usesLayerStack: Bool
+    let isVisible: Bool
+    let isBlackout: Bool
+    let brightness: Double
+    let opacity: Double
+    let colorCorrection: SurfaceColorCorrection?
+    let effectStack: [SurfaceEffect]?
+    let contentTransform: SurfaceContentTransform?
+
+    init(_ surface: ProjectionSurface) {
+        id = surface.id
+        outputID = surface.outputID
+        corners = surface.corners
+        maskPoints = surface.maskPoints
+        sourcePath = surface.sourcePath
+        usesLayerStack = surface.usesLayerStack
+        isVisible = surface.isVisible
+        isBlackout = surface.isBlackout
+        brightness = surface.brightness
+        opacity = surface.opacity
+        colorCorrection = surface.colorCorrection
+        effectStack = surface.effectStack
+        contentTransform = surface.contentTransform
+    }
+
+    var hasUsableGeometry: Bool {
+        ProjectiveTransform.isConvexQuad(corners)
     }
 }
 
 struct RenderSnapshot {
     let layers: [RenderLayer]
     let sourceCatalog: [MediaSource]
-    let surfaces: [ProjectionSurface]
-    let outputs: [ProjectionOutput]
+    let surfaces: [RenderSurface]
     let isBlackout: Bool
     let outputIntensity: Double
     let calibrationPattern: CalibrationPattern
     let surfaceTransitionOpacityByID: [UUID: Double]
+    let maximumVisibleSurfaces: Int
+    let maximumActiveLayers: Int
+    let visualEffectsEnabled: Bool
 }
 
 private struct SurfaceGeometrySnapshot: Equatable {
@@ -1510,6 +1678,8 @@ private struct SurfaceGeometrySnapshot: Equatable {
     let corners: [NormalizedPoint]
     let maskPoints: [NormalizedPoint]
     let additionalMaskPaths: [ProjectionMaskPath]
+    let alphaMaskPath: String?
+    let alphaMaskChannel: ProjectionAlphaMaskChannel?
     let meshWarp: MeshWarp?
     let contentTransform: SurfaceContentTransform?
 
@@ -1519,12 +1689,16 @@ private struct SurfaceGeometrySnapshot: Equatable {
         corners = surface.corners
         maskPoints = surface.maskPoints
         additionalMaskPaths = surface.additionalMaskPaths ?? []
+        alphaMaskPath = surface.alphaMaskPath
+        alphaMaskChannel = surface.alphaMaskChannel
         meshWarp = surface.meshWarp
         contentTransform = surface.contentTransform
     }
 }
 
 final class RenderSession: ObservableObject {
+    let renderInvalidation = PassthroughSubject<Void, Never>()
+
     @Published private(set) var layers: [RenderLayer] = []
     @Published private(set) var surfaces: [ProjectionSurface] = [.main]
     @Published private(set) var outputs: [ProjectionOutput] = [.main]
@@ -1540,12 +1714,15 @@ final class RenderSession: ObservableObject {
     private let lock = NSLock()
     private var renderLayers: [RenderLayer] = []
     private var renderSourceCatalog: [MediaSource] = []
-    private var renderSurfaces: [ProjectionSurface] = [.main]
+    private var renderSurfaces: [RenderSurface] = [RenderSurface(.main)]
     private var renderOutputs: [ProjectionOutput] = [.main]
     private var renderBlackout = false
     private var renderOutputIntensity = 1.0
     private var renderCalibrationPattern: CalibrationPattern = .off
     private var renderSurfaceTransitionOpacityByID: [UUID: Double] = [:]
+    private var renderMaximumVisibleSurfaces = 2
+    private var renderMaximumActiveLayers = 2
+    private var renderVisualEffectsEnabled = false
     private var sceneTransitionID = UUID()
     private var geometryUndoHistory: [[SurfaceGeometrySnapshot]] = []
     private var geometryRedoHistory: [[SurfaceGeometrySnapshot]] = []
@@ -1556,6 +1733,24 @@ final class RenderSession: ObservableObject {
         lock.lock()
         renderSourceCatalog = sources
         lock.unlock()
+        // A preview can pause after drawing an empty frame. The source catalog
+        // determines whether saved surface references can render, so wake
+        // preview renderers when asynchronously restored media becomes ready.
+        renderInvalidation.send()
+    }
+
+    func setPerformanceOptions(maximumVisibleSurfaces: Int, maximumActiveLayers: Int, visualEffectsEnabled: Bool) {
+        let boundedSurfaces = min(max(maximumVisibleSurfaces, 1), 8)
+        let boundedLayers = min(max(maximumActiveLayers, 1), 8)
+        lock.lock()
+        let changed = renderMaximumVisibleSurfaces != boundedSurfaces
+            || renderMaximumActiveLayers != boundedLayers
+            || renderVisualEffectsEnabled != visualEffectsEnabled
+        renderMaximumVisibleSurfaces = boundedSurfaces
+        renderMaximumActiveLayers = boundedLayers
+        renderVisualEffectsEnabled = visualEffectsEnabled
+        lock.unlock()
+        if changed { renderInvalidation.send() }
     }
 
     @discardableResult
@@ -1606,6 +1801,35 @@ final class RenderSession: ObservableObject {
         commit(layers: updated, surfaces: surfaces)
     }
 
+    func setLayerGroup(_ groupName: String?, for layerID: UUID) {
+        var updated = layers
+        guard let sourceIndex = updated.firstIndex(where: { $0.id == layerID }) else { return }
+        let cleanedGroupName = groupName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedGroupName = cleanedGroupName.flatMap { $0.isEmpty ? nil : String($0.prefix(80)) }
+        guard updated[sourceIndex].groupName != normalizedGroupName else { return }
+
+        var layer = updated.remove(at: sourceIndex)
+        let placementGroup = normalizedGroupName ?? layer.groupName
+        layer.groupName = normalizedGroupName
+        let targetIndex = placementGroup.flatMap { name in updated.lastIndex(where: { $0.groupName == name }).map { $0 + 1 } }
+            ?? min(sourceIndex, updated.count)
+        updated.insert(layer, at: targetIndex)
+        commit(layers: updated, surfaces: surfaces)
+    }
+
+    func renameLayerGroup(_ currentName: String, to newName: String) {
+        let cleanedName = String(newName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !cleanedName.isEmpty, currentName != cleanedName else { return }
+        var updated = layers
+        var didChange = false
+        for index in updated.indices where updated[index].groupName == currentName {
+            updated[index].groupName = cleanedName
+            didChange = true
+        }
+        guard didChange else { return }
+        commit(layers: updated, surfaces: surfaces)
+    }
+
     func setLayerLocked(_ locked: Bool, for layerID: UUID) {
         var updated = layers
         guard let index = updated.firstIndex(where: { $0.id == layerID }), updated[index].isLocked != locked else { return }
@@ -1634,15 +1858,108 @@ final class RenderSession: ObservableObject {
 
     func moveLayer(_ layerID: UUID, by offset: Int) {
         guard offset != 0, let sourceIndex = layers.firstIndex(where: { $0.id == layerID }) else { return }
-        let destinationIndex = sourceIndex + offset
-        guard layers.indices.contains(destinationIndex), !layers[sourceIndex].isLocked else { return }
+        guard !layers[sourceIndex].isLocked else { return }
         let step = offset > 0 ? 1 : -1
-        for crossedIndex in stride(from: sourceIndex + step, through: destinationIndex, by: step) {
-            guard !layers[crossedIndex].isLocked else { return }
-        }
         var updated = layers
-        let layer = updated.remove(at: sourceIndex)
-        updated.insert(layer, at: destinationIndex)
+
+        if let groupName = layers[sourceIndex].groupName {
+            var lowerBound = sourceIndex
+            var upperBound = sourceIndex
+            while lowerBound > 0, layers[lowerBound - 1].groupName == groupName { lowerBound -= 1 }
+            while upperBound + 1 < layers.count, layers[upperBound + 1].groupName == groupName { upperBound += 1 }
+
+            let isInsideGroup = step > 0 ? sourceIndex < upperBound : sourceIndex > lowerBound
+            if isInsideGroup {
+                let adjacentIndex = sourceIndex + step
+                guard layers.indices.contains(adjacentIndex), !layers[adjacentIndex].isLocked else { return }
+                updated.swapAt(sourceIndex, adjacentIndex)
+            } else {
+                let neighboringIndex = step > 0 ? upperBound + 1 : lowerBound - 1
+                guard layers.indices.contains(neighboringIndex),
+                      !layers[neighboringIndex].isLocked,
+                      !layers[lowerBound...upperBound].contains(where: \.isLocked) else { return }
+                let groupLayers = Array(updated[lowerBound...upperBound])
+                updated.removeSubrange(lowerBound...upperBound)
+                let insertionIndex = step > 0 ? lowerBound + 1 : lowerBound - 1
+                updated.insert(contentsOf: groupLayers, at: insertionIndex)
+            }
+        } else {
+            let adjacentIndex = sourceIndex + step
+            guard layers.indices.contains(adjacentIndex), !layers[adjacentIndex].isLocked else { return }
+            if let neighboringGroup = layers[adjacentIndex].groupName {
+                let groupIndices = layers.indices.filter { layers[$0].groupName == neighboringGroup }
+                guard let firstGroupIndex = groupIndices.first, let lastGroupIndex = groupIndices.last,
+                      !layers[firstGroupIndex...lastGroupIndex].contains(where: \.isLocked) else { return }
+                let layer = updated.remove(at: sourceIndex)
+                let remainingGroupIndices = updated.indices.filter { updated[$0].groupName == neighboringGroup }
+                guard let first = remainingGroupIndices.first, let last = remainingGroupIndices.last else { return }
+                updated.insert(layer, at: step > 0 ? last + 1 : first)
+            } else {
+                updated.swapAt(sourceIndex, adjacentIndex)
+            }
+        }
+        commit(layers: updated, surfaces: surfaces)
+    }
+
+    /// Moves a layer above another layer in the top-to-bottom stack presentation.
+    /// A group moves as a unit when it is dropped outside itself; dropping within
+    /// the same group reorders only that member and keeps the group contiguous.
+    func moveLayer(_ layerID: UUID, above targetLayerID: UUID) {
+        guard layerID != targetLayerID,
+              let sourceIndex = layers.firstIndex(where: { $0.id == layerID }),
+              let targetIndex = layers.firstIndex(where: { $0.id == targetLayerID }),
+              !layers[sourceIndex].isLocked,
+              !layers[targetIndex].isLocked else { return }
+
+        let sourceGroup = layers[sourceIndex].groupName
+        let targetGroup = layers[targetIndex].groupName
+        var sourceRange = sourceIndex...sourceIndex
+        if let sourceGroup {
+            while sourceRange.lowerBound > 0,
+                  layers[sourceRange.lowerBound - 1].groupName == sourceGroup {
+                sourceRange = (sourceRange.lowerBound - 1)...sourceRange.upperBound
+            }
+            while sourceRange.upperBound + 1 < layers.count,
+                  layers[sourceRange.upperBound + 1].groupName == sourceGroup {
+                sourceRange = sourceRange.lowerBound...(sourceRange.upperBound + 1)
+            }
+        }
+        guard !layers[sourceRange].contains(where: \.isLocked) else { return }
+
+        let sameGroup = sourceGroup != nil && sourceGroup == targetGroup
+        if !sameGroup,
+           let targetGroup,
+           layers.contains(where: { $0.groupName == targetGroup && $0.isLocked }) {
+            return
+        }
+        let movementRange: ClosedRange<Int>
+        if sameGroup {
+            movementRange = min(sourceIndex, targetIndex)...max(sourceIndex, targetIndex)
+        } else if targetIndex < sourceRange.lowerBound {
+            movementRange = targetIndex...sourceRange.lowerBound
+        } else {
+            movementRange = sourceRange.upperBound...targetIndex
+        }
+        guard !layers[movementRange].contains(where: \.isLocked) else { return }
+
+        var updated = layers
+        if sameGroup {
+            let layer = updated.remove(at: sourceIndex)
+            guard let adjustedTargetIndex = updated.firstIndex(where: { $0.id == targetLayerID }) else { return }
+            updated.insert(layer, at: adjustedTargetIndex + 1)
+        } else {
+            let movingLayers = Array(updated[sourceRange])
+            updated.removeSubrange(sourceRange)
+            guard let adjustedTargetIndex = updated.firstIndex(where: { $0.id == targetLayerID }) else { return }
+            let insertionIndex: Int
+            if let targetGroup {
+                insertionIndex = (updated.lastIndex(where: { $0.groupName == targetGroup }) ?? adjustedTargetIndex) + 1
+            } else {
+                insertionIndex = adjustedTargetIndex + 1
+            }
+            updated.insert(contentsOf: movingLayers, at: insertionIndex)
+        }
+        guard updated.map(\.id) != layers.map(\.id) else { return }
         commit(layers: updated, surfaces: surfaces)
     }
 
@@ -1764,19 +2081,6 @@ final class RenderSession: ObservableObject {
         setOutputs(updated)
     }
 
-    func updateOutputMaskConfiguration(
-        _ outputID: UUID,
-        _ update: (inout ProjectionOutput) -> Void
-    ) {
-        guard !isMappingLocked else { return }
-        guard var output = outputs.first(where: { $0.id == outputID }) else { return }
-        update(&output)
-        output = output.sanitized()
-        guard outputs.first(where: { $0.id == outputID }) != output else { return }
-        recordGeometryChange()
-        updateOutput(output)
-    }
-
     func removeOutput(_ outputID: UUID) {
         guard !isMappingLocked, outputID != ProjectionOutput.mainID, outputs.contains(where: { $0.id == outputID }) else { return }
         setOutputs(outputs.filter { $0.id != outputID })
@@ -1836,7 +2140,10 @@ final class RenderSession: ObservableObject {
     func updateSurface(_ surface: ProjectionSurface) {
         var updated = surfaces
         guard let index = updated.firstIndex(where: { $0.id == surface.id }) else { return }
-        updated[index] = surface
+        var sanitizedSurface = surface
+        let expansion = sanitizedSurface.maskExpansion ?? 0
+        sanitizedSurface.maskExpansion = min(max(expansion.isFinite ? expansion : 0, -0.1), 0.1)
+        updated[index] = sanitizedSurface
         commit(layers: layers, surfaces: updated)
     }
 
@@ -1858,6 +2165,13 @@ final class RenderSession: ObservableObject {
         guard surface.corners[cornerIndex] != updatedPoint else { return }
         var corners = surface.corners
         corners[cornerIndex] = updatedPoint
+        applyTransformedCorners(corners, to: surface)
+    }
+
+    func setSurfaceCorners(_ corners: [NormalizedPoint], on surfaceID: UUID) {
+        guard let surface = surfaces.first(where: { $0.id == surfaceID }),
+              !isMappingLocked, !surface.isLocked, corners.count == 4,
+              ProjectiveTransform.isConvexQuad(corners) else { return }
         applyTransformedCorners(corners, to: surface)
     }
 
@@ -1939,102 +2253,6 @@ final class RenderSession: ObservableObject {
         applyTransformedCorners(transform(surface.corners, amount), to: surface)
     }
 
-    func setMeshWarpEnabled(_ enabled: Bool, on surfaceID: UUID) {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked else { return }
-        guard (surface.meshWarp != nil) != enabled else { return }
-        surface.meshWarp = enabled ? MeshWarp() : nil
-        guard surface.hasUsableGeometry else { return }
-        recordGeometryChange()
-        updateSurface(surface)
-    }
-
-    func setMeshWarpSubdivisions(_ subdivisions: Int, on surfaceID: UUID) {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }),
-              !isMappingLocked, !surface.isLocked, let currentWarp = surface.meshWarp?.sanitized() else { return }
-        let safeSubdivisions = min(max(subdivisions, 2), 6)
-        guard currentWarp.subdivisionCount != safeSubdivisions else { return }
-        let oldDivisions = currentWarp.subdivisionCount
-        let newInterior = safeSubdivisions - 1
-
-        func offsetAt(row: Int, column: Int) -> NormalizedPoint {
-            guard row > 0, row < oldDivisions, column > 0, column < oldDivisions else {
-                return NormalizedPoint(0, 0)
-            }
-            let index = (row - 1) * (oldDivisions - 1) + column - 1
-            return currentWarp.controlOffsets[index]
-        }
-
-        func interpolatedOffset(x: Double, y: Double) -> NormalizedPoint {
-            let gridX = x * Double(oldDivisions)
-            let gridY = y * Double(oldDivisions)
-            let x0 = min(Int(floor(gridX)), oldDivisions)
-            let y0 = min(Int(floor(gridY)), oldDivisions)
-            let x1 = min(x0 + 1, oldDivisions)
-            let y1 = min(y0 + 1, oldDivisions)
-            let tx = gridX - Double(x0)
-            let ty = gridY - Double(y0)
-            let topLeft = offsetAt(row: y0, column: x0)
-            let topRight = offsetAt(row: y0, column: x1)
-            let bottomLeft = offsetAt(row: y1, column: x0)
-            let bottomRight = offsetAt(row: y1, column: x1)
-            let top = NormalizedPoint(
-                topLeft.x + (topRight.x - topLeft.x) * tx,
-                topLeft.y + (topRight.y - topLeft.y) * tx
-            )
-            let bottom = NormalizedPoint(
-                bottomLeft.x + (bottomRight.x - bottomLeft.x) * tx,
-                bottomLeft.y + (bottomRight.y - bottomLeft.y) * tx
-            )
-            return NormalizedPoint(
-                top.x + (bottom.x - top.x) * ty,
-                top.y + (bottom.y - top.y) * ty
-            )
-        }
-
-        var offsets: [NormalizedPoint] = []
-        offsets.reserveCapacity(newInterior * newInterior)
-        for row in 1..<safeSubdivisions {
-            for column in 1..<safeSubdivisions {
-                offsets.append(interpolatedOffset(
-                    x: Double(column) / Double(safeSubdivisions),
-                    y: Double(row) / Double(safeSubdivisions)
-                ))
-            }
-        }
-        surface.meshWarp = MeshWarp(subdivisions: safeSubdivisions, controlOffsets: offsets).sanitized()
-        guard surface.hasUsableGeometry else { return }
-        recordGeometryChange()
-        updateSurface(surface)
-    }
-
-    func updateMeshControlPoint(_ pointIndex: Int, to point: NormalizedPoint, on surfaceID: UUID) {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }),
-              !isMappingLocked, !surface.isLocked, let existingWarp = surface.meshWarp?.sanitized(),
-              existingWarp.controlOffsets.indices.contains(pointIndex) else { return }
-        let divisions = existingWarp.subdivisionCount
-        let interior = divisions - 1
-        let row = pointIndex / interior + 1
-        let column = pointIndex % interior + 1
-        let sourcePoint = NormalizedPoint(Double(column) / Double(divisions), Double(row) / Double(divisions))
-        guard let base = ProjectiveTransform.sourceToOutput(sourcePoint, corners: surface.corners) else { return }
-        var warp = existingWarp
-        let boundedPoint = point.clamped()
-        warp.controlOffsets[pointIndex] = NormalizedPoint(boundedPoint.x - base.x, boundedPoint.y - base.y)
-        surface.meshWarp = warp.sanitized()
-        guard surface.hasUsableGeometry else { return }
-        recordGeometryChange()
-        updateSurface(surface)
-    }
-
-    func resetMeshWarp(on surfaceID: UUID) {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }),
-              !isMappingLocked, !surface.isLocked, surface.meshWarp != nil,
-              surface.meshWarp?.controlOffsets.contains(where: { abs($0.x) > 0.000001 || abs($0.y) > 0.000001 }) == true else { return }
-        recordGeometryChange()
-        surface.meshWarp = MeshWarp()
-        updateSurface(surface)
-    }
-
     func beginGeometryEdit() {
         guard geometryEditSnapshot == nil else { return }
         geometryEditSnapshot = geometrySnapshot()
@@ -2053,7 +2271,7 @@ final class RenderSession: ObservableObject {
     func translateSurface(_ surfaceID: UUID, dx: Double, dy: Double) {
         guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked,
               dx.isFinite, dy.isFinite else { return }
-        let boundaryPoints = surface.meshGridPoints ?? surface.corners
+        let boundaryPoints = surface.corners
         let minimumX = boundaryPoints.map(\.x).min() ?? 0
         let maximumX = boundaryPoints.map(\.x).max() ?? 1
         let minimumY = boundaryPoints.map(\.y).min() ?? 0
@@ -2063,6 +2281,7 @@ final class RenderSession: ObservableObject {
         guard abs(boundedDX) > 0.0000001 || abs(boundedDY) > 0.0000001 else { return }
         recordGeometryChange()
         surface.corners = surface.corners.map { NormalizedPoint($0.x + boundedDX, $0.y + boundedDY) }
+        surface.meshWarp = nil
         updateSurface(surface)
     }
 
@@ -2100,11 +2319,11 @@ final class RenderSession: ObservableObject {
     func resetGeometry(on surfaceID: UUID) {
         guard var surface = surfaces.first(where: { $0.id == surfaceID }),
               !isMappingLocked, !surface.isLocked else { return }
-        let meshNeedsReset = surface.meshWarp != nil && surface.meshWarp?.sanitized() != MeshWarp()
+        let meshNeedsReset = surface.meshWarp != nil
         guard surface.corners != ProjectionSurface.rectanglePoints || meshNeedsReset else { return }
         recordGeometryChange()
         surface.corners = ProjectionSurface.rectanglePoints
-        if surface.meshWarp != nil { surface.meshWarp = MeshWarp() }
+        surface.meshWarp = nil
         updateSurface(surface)
     }
 
@@ -2132,82 +2351,17 @@ final class RenderSession: ObservableObject {
         updateSurface(surface)
     }
 
-    func addMaskPath(
-        name: String,
-        operation: ProjectionMaskOperation,
-        points: [NormalizedPoint],
-        on surfaceID: UUID
-    ) -> UUID? {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked,
-              points.count >= 3, points.count <= 32,
-              (surface.additionalMaskPaths ?? []).count < 7 else { return nil }
-        let path = ProjectionMaskPath(name: name, operation: operation, points: points)
-        recordGeometryChange()
-        surface.additionalMaskPaths = (surface.additionalMaskPaths ?? []) + [path]
-        surface.maskKind = .polygon
-        updateSurface(surface)
-        return path.id
-    }
-
-    func removeMaskPath(_ pathID: UUID, on surfaceID: UUID) {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked,
-              let paths = surface.additionalMaskPaths,
-              paths.contains(where: { $0.id == pathID }) else { return }
-        recordGeometryChange()
-        surface.additionalMaskPaths = paths.filter { $0.id != pathID }
-        if surface.additionalMaskPaths?.isEmpty == true { surface.additionalMaskPaths = nil }
-        updateSurface(surface)
-    }
-
-    func setMaskPathOperation(_ pathID: UUID, operation: ProjectionMaskOperation, on surfaceID: UUID) {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked,
-              var paths = surface.additionalMaskPaths,
-              let pathIndex = paths.firstIndex(where: { $0.id == pathID }),
-              paths[pathIndex].operation != operation else { return }
-        recordGeometryChange()
-        paths[pathIndex].operation = operation
-        surface.additionalMaskPaths = paths
-        updateSurface(surface)
-    }
-
     func updateMaskPathPoint(_ pathID: UUID, pointIndex: Int, to point: NormalizedPoint, on surfaceID: UUID) {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked,
-              var paths = surface.additionalMaskPaths,
-              let pathIndex = paths.firstIndex(where: { $0.id == pathID }),
-              paths[pathIndex].points.indices.contains(pointIndex) else { return }
-        let boundedPoint = point.clamped()
-        guard paths[pathIndex].points[pointIndex] != boundedPoint else { return }
+        guard var surface = surfaces.first(where: { $0.id == surfaceID }),
+              !isMappingLocked, !surface.isLocked,
+              var maskPaths = surface.additionalMaskPaths,
+              let pathIndex = maskPaths.firstIndex(where: { $0.id == pathID }),
+              maskPaths[pathIndex].points.indices.contains(pointIndex) else { return }
+        let updatedPoint = point.clamped()
+        guard maskPaths[pathIndex].points[pointIndex] != updatedPoint else { return }
         recordGeometryChange()
-        paths[pathIndex].points[pointIndex] = boundedPoint
-        surface.additionalMaskPaths = paths
-        updateSurface(surface)
-    }
-
-    func insertMaskPathPoint(after edgeIndex: Int, pathID: UUID, on surfaceID: UUID) {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked,
-              var paths = surface.additionalMaskPaths,
-              let pathIndex = paths.firstIndex(where: { $0.id == pathID }),
-              paths[pathIndex].points.count < 32,
-              paths[pathIndex].points.indices.contains(edgeIndex) else { return }
-        let points = paths[pathIndex].points
-        let nextIndex = (edgeIndex + 1) % points.count
-        let start = points[edgeIndex]
-        let end = points[nextIndex]
-        recordGeometryChange()
-        paths[pathIndex].points.insert(NormalizedPoint((start.x + end.x) * 0.5, (start.y + end.y) * 0.5), at: edgeIndex + 1)
-        surface.additionalMaskPaths = paths
-        updateSurface(surface)
-    }
-
-    func removeMaskPathPoint(at pointIndex: Int, pathID: UUID, on surfaceID: UUID) {
-        guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked,
-              var paths = surface.additionalMaskPaths,
-              let pathIndex = paths.firstIndex(where: { $0.id == pathID }),
-              paths[pathIndex].points.count > 3,
-              paths[pathIndex].points.indices.contains(pointIndex) else { return }
-        recordGeometryChange()
-        paths[pathIndex].points.remove(at: pointIndex)
-        surface.additionalMaskPaths = paths
+        maskPaths[pathIndex].points[pointIndex] = updatedPoint
+        surface.additionalMaskPaths = maskPaths
         updateSurface(surface)
     }
 
@@ -2252,12 +2406,33 @@ final class RenderSession: ObservableObject {
         updateSurface(surface)
     }
 
+    func setSurfaceAlphaMask(_ path: String?, on surfaceID: UUID) {
+        guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked,
+              surface.alphaMaskPath != path else { return }
+        recordGeometryChange()
+        surface.alphaMaskPath = path
+        surface.alphaMaskChannel = path == nil ? nil : (surface.alphaMaskChannel ?? .transparency)
+        updateSurface(surface)
+    }
+
+    func setSurfaceAlphaMaskChannel(_ channel: ProjectionAlphaMaskChannel, on surfaceID: UUID) {
+        guard var surface = surfaces.first(where: { $0.id == surfaceID }), !isMappingLocked, !surface.isLocked,
+              surface.alphaMaskPath != nil, surface.alphaMaskChannel != channel else { return }
+        recordGeometryChange()
+        surface.alphaMaskChannel = channel
+        updateSurface(surface)
+    }
+
     func updateSourceReference(from oldReference: String, to newReference: String) {
         guard oldReference != newReference else { return }
         var updatedSurfaces = surfaces
         var foundReference = false
         for index in updatedSurfaces.indices where updatedSurfaces[index].sourcePath == oldReference {
             updatedSurfaces[index].sourcePath = newReference
+            foundReference = true
+        }
+        for index in updatedSurfaces.indices where updatedSurfaces[index].alphaMaskPath == oldReference {
+            updatedSurfaces[index].alphaMaskPath = newReference
             foundReference = true
         }
 
@@ -2319,6 +2494,32 @@ final class RenderSession: ObservableObject {
     }
 
     func captureScene(named name: String) -> ScenePreset {
+        let scene = makeSceneSnapshot(named: name)
+        scenes.append(scene)
+        currentSceneID = scene.id
+        return scene
+    }
+
+    @discardableResult
+    func updateSceneFromCurrentState(_ sceneID: UUID) -> ScenePreset? {
+        guard let index = scenes.firstIndex(where: { $0.id == sceneID }) else { return nil }
+        let previous = scenes[index]
+        let updated = makeSceneSnapshot(
+            named: previous.name,
+            id: previous.id,
+            operatorNotes: previous.operatorNotes,
+            autoAdvanceAfter: previous.autoAdvanceAfter
+        )
+        scenes[index] = updated
+        return updated
+    }
+
+    private func makeSceneSnapshot(
+        named name: String,
+        id: UUID = UUID(),
+        operatorNotes: String? = nil,
+        autoAdvanceAfter: TimeInterval? = nil
+    ) -> ScenePreset {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let catalogByPath = Dictionary(snapshot().sourceCatalog.map { ($0.reference, $0) }, uniquingKeysWith: { first, _ in first })
         let surfaceStates = surfaces.map { surface -> SceneSurfaceState in
@@ -2333,10 +2534,12 @@ final class RenderSession: ObservableObject {
                 isLooping: source.kind == .video ? source.isLooping : nil,
                 isPlaying: source.kind == .video ? source.isPlaying : nil,
                 playbackTime: source.kind == .video ? source.playbackTimeSeconds : nil,
-                playbackRate: source.kind == .video ? source.playbackRate : nil
+                playbackRate: source.kind == .video ? source.playbackRate : nil,
+                playbackRange: source.kind == .video ? source.playbackRange : nil
             )
         }
         let scene = ScenePreset(
+            id: id,
             name: trimmedName.isEmpty ? "Scene \(scenes.count + 1)" : trimmedName,
             layers: layers.map { layer in
                 var state = layer.savedState
@@ -2345,10 +2548,12 @@ final class RenderSession: ObservableObject {
                 return state
             },
             surfaces: surfaceStates,
-            isBlackout: isBlackout
+            surfaceSetIsComplete: true,
+            isBlackout: isBlackout,
+            outputIntensity: outputIntensity,
+            operatorNotes: operatorNotes,
+            autoAdvanceAfter: autoAdvanceAfter
         )
-        scenes.append(scene)
-        currentSceneID = scene.id
         return scene
     }
 
@@ -2411,31 +2616,27 @@ final class RenderSession: ObservableObject {
                 isSolo: false,
                 isLocked: currentLockStateByID[saved.id] ?? false,
                 opacity: saved.opacity,
+                groupName: saved.groupName,
                 contentTransform: saved.contentTransform,
                 effectStack: saved.effectStack
             )
         }
-        var restoredSurfaces = surfaces
-        for state in scene.surfaces {
-            guard let index = restoredSurfaces.firstIndex(where: { $0.id == state.surfaceID }) else { continue }
-            restoredSurfaces[index].sourcePath = state.sourcePath
-            restoredSurfaces[index].usesLayerStack = state.usesLayerStack
-            restoredSurfaces[index].isVisible = state.isVisible
-            restoredSurfaces[index].isBlackout = state.isBlackout
-            restoredSurfaces[index].isMaskInverted = state.isMaskInverted
-            restoredSurfaces[index].brightness = min(max(state.brightness, 0), 1)
-            restoredSurfaces[index].opacity = min(max(state.opacity, 0), 1)
-            restoredSurfaces[index].colorCorrection = state.colorCorrection?.sanitized()
-            restoredSurfaces[index].effectStack = state.effectStack?
-                .prefix(SurfaceEffect.maximumStackSize)
-                .map { $0.sanitized() }
-        }
+        let restoredSurfaces = makeRestoredSurfaces(for: scene)
         let targetSurfaceStateByID = Dictionary(
             scene.surfaces.map { ($0.surfaceID, $0) },
             uniquingKeysWith: { _, latest in latest }
         )
         let transitioningSurfaceIDs = Set(surfaces.compactMap { current -> UUID? in
             guard let target = targetSurfaceStateByID[current.id] else { return nil }
+            let geometryChanged = target.geometry.map { geometry in
+                current.corners != geometry.corners
+                    || current.maskKind != geometry.maskKind
+                    || current.maskPoints != geometry.maskPoints
+                    || current.additionalMaskPaths != geometry.additionalMaskPaths
+                    || current.maskFeather != geometry.maskFeather
+                    || current.maskExpansion != geometry.maskExpansion
+                    || current.meshWarp != geometry.meshWarp
+            } ?? false
             let hasVisualChange = current.sourcePath != target.sourcePath
                 || current.usesLayerStack != target.usesLayerStack
                 || current.isVisible != target.isVisible
@@ -2445,6 +2646,10 @@ final class RenderSession: ObservableObject {
                 || current.opacity != target.opacity
                 || current.colorCorrection != target.colorCorrection
                 || current.effectStack != target.effectStack
+                || current.contentTransform != target.contentTransform
+                || current.alphaMaskPath != target.alphaMaskPath
+                || (current.alphaMaskChannel ?? .transparency) != (target.alphaMaskChannel ?? .transparency)
+                || geometryChanged
             return hasVisualChange ? current.id : nil
         })
         currentSceneID = scene.id
@@ -2453,7 +2658,9 @@ final class RenderSession: ObservableObject {
             scene.layers.map { ($0.sourcePath, $0) }
                 + scene.surfaces.compactMap { state -> (String, SavedLayerState)? in
                     guard let path = state.sourcePath,
-                          state.audioMuted != nil || state.audioVolume != nil || state.audioDelayMilliseconds != nil else { return nil }
+                          state.audioMuted != nil || state.audioVolume != nil || state.audioDelayMilliseconds != nil
+                            || state.isLooping != nil || state.isPlaying != nil || state.playbackTime != nil
+                            || state.playbackRate != nil || state.playbackRange != nil else { return nil }
                     return (path, SavedLayerState(
                         sourcePath: path,
                         isPlaying: state.isPlaying ?? false,
@@ -2462,7 +2669,8 @@ final class RenderSession: ObservableObject {
                         isAudioMuted: state.audioMuted,
                         audioVolume: state.audioVolume,
                         audioDelayMilliseconds: state.audioDelayMilliseconds,
-                        isLooping: state.isLooping
+                        isLooping: state.isLooping,
+                        playbackRange: state.playbackRange
                     ))
                 },
             uniquingKeysWith: { first, _ in first }
@@ -2516,6 +2724,7 @@ final class RenderSession: ObservableObject {
         let transitionID = UUID()
         sceneTransitionID = transitionID
         let targetBlackout = scene.isBlackout ?? isBlackout
+        setOutputIntensity(scene.outputIntensity ?? outputIntensity)
         let effectiveTransitionDuration = transitionStyle == .cut ? 0 : max(transitionDuration, 0)
         let shouldFade = effectiveTransitionDuration > 0
             && (!layers.isEmpty || !restoredLayers.isEmpty || !audioTracks.isEmpty || !transitioningSurfaceIDs.isEmpty)
@@ -2532,6 +2741,9 @@ final class RenderSession: ObservableObject {
             guard let source = sourcesByPath[saved.sourcePath] else { continue }
             if let isLooping = saved.isLooping { source.setLooping(isLooping) }
             if let playbackRate = saved.playbackRate { source.setPlaybackRate(playbackRate) }
+            if let playbackRange = saved.playbackRange {
+                source.setPlaybackRange(playbackRange, persistPreference: false)
+            }
             source.restorePlayback(isPlaying: saved.isPlaying, at: saved.playbackTime)
             if let delay = saved.audioDelayMilliseconds { source.setAudioDelayMilliseconds(delay) }
         }
@@ -2540,6 +2752,9 @@ final class RenderSession: ObservableObject {
             if let delay = state.audioDelayMilliseconds { source.setAudioDelayMilliseconds(delay) }
             if let isLooping = state.isLooping { source.setLooping(isLooping) }
             if let playbackRate = state.playbackRate { source.setPlaybackRate(playbackRate) }
+            if let playbackRange = state.playbackRange {
+                source.setPlaybackRange(playbackRange, persistPreference: false)
+            }
             if let isPlaying = state.isPlaying {
                 source.restorePlayback(isPlaying: isPlaying, at: state.playbackTime ?? source.playbackTimeSeconds)
             }
@@ -2669,16 +2884,19 @@ final class RenderSession: ObservableObject {
                 isSolo: $0.isSolo,
                 isLocked: $0.isLocked,
                 opacity: $0.opacity,
+                groupName: $0.groupName,
                 contentTransform: $0.contentTransform,
                 effectStack: $0.effectStack
             )
         }
+        let copiedSurfaces: [ProjectionSurface] = other.surfaces
         commit(
             layers: copiedLayers,
-            surfaces: snapshot.surfaces,
+            surfaces: copiedSurfaces,
             blackout: snapshot.isBlackout,
             calibration: snapshot.calibrationPattern
         )
+        setOutputIntensity(snapshot.outputIntensity)
         setOutputs(other.outputs)
         scenes = other.scenes
         currentSceneID = other.currentSceneID
@@ -2690,7 +2908,8 @@ final class RenderSession: ObservableObject {
         let savedSurfaceByPath = Dictionary(
             scene.surfaces.compactMap { state -> (String, SceneSurfaceState)? in
                 guard let path = state.sourcePath,
-                      state.isLooping != nil || state.isPlaying != nil || state.playbackTime != nil || state.playbackRate != nil else { return nil }
+                      state.isLooping != nil || state.isPlaying != nil || state.playbackTime != nil
+                        || state.playbackRate != nil || state.playbackRange != nil else { return nil }
                 return (path, state)
             },
             uniquingKeysWith: { first, _ in first }
@@ -2704,11 +2923,13 @@ final class RenderSession: ObservableObject {
             let playbackTime = savedLayer?.playbackTime ?? savedSurface?.playbackTime ?? source.playbackTimeSeconds
             let isLooping = savedLayer?.isLooping ?? savedSurface?.isLooping
             let playbackRate = savedLayer?.playbackRate ?? savedSurface?.playbackRate
+            let playbackRange = savedLayer?.playbackRange ?? savedSurface?.playbackRange
             guard let stagedSource = source.makeSilentPreviewCopy(
                 isPlaying: isPlaying,
                 at: playbackTime,
                 isLooping: isLooping,
-                playbackRate: playbackRate
+                playbackRate: playbackRate,
+                playbackRange: playbackRange
             ) else {
                 return (source.reference, source)
             }
@@ -2727,26 +2948,75 @@ final class RenderSession: ObservableObject {
                 isSolo: false,
                 isLocked: false,
                 opacity: saved.opacity,
+                groupName: saved.groupName,
                 contentTransform: saved.contentTransform,
                 effectStack: saved.effectStack
             )
         }
-        var stagedSurfaces = surfaces
-        for state in scene.surfaces {
-            guard let index = stagedSurfaces.firstIndex(where: { $0.id == state.surfaceID }) else { continue }
-            stagedSurfaces[index].sourcePath = state.sourcePath
-            stagedSurfaces[index].usesLayerStack = state.usesLayerStack
-            stagedSurfaces[index].isVisible = state.isVisible
-            stagedSurfaces[index].isBlackout = state.isBlackout
-            stagedSurfaces[index].isMaskInverted = state.isMaskInverted
-            stagedSurfaces[index].brightness = min(max(state.brightness, 0), 1)
-            stagedSurfaces[index].opacity = min(max(state.opacity, 0), 1)
-            stagedSurfaces[index].colorCorrection = state.colorCorrection?.sanitized()
-            stagedSurfaces[index].effectStack = state.effectStack?
-                .prefix(SurfaceEffect.maximumStackSize)
-                .map { $0.sanitized() }
+        let stagedSurfaces = makeRestoredSurfaces(for: scene)
+        commit(layers: stagedLayers, surfaces: stagedSurfaces, blackout: scene.isBlackout)
+        if let outputIntensity = scene.outputIntensity { setOutputIntensity(outputIntensity) }
+    }
+
+    private func applying(_ state: SceneSurfaceState, to original: ProjectionSurface) -> ProjectionSurface {
+        var surface = state.surfaceSnapshot ?? original
+        if let geometry = state.geometry {
+            if geometry.corners.count == 4 && ProjectiveTransform.isConvexQuad(geometry.corners) {
+                surface.corners = geometry.corners.map { $0.clamped() }
+            }
+            surface.maskKind = geometry.maskKind
+            if geometry.maskPoints.count >= 3 && geometry.maskPoints.count <= 32 {
+                surface.maskPoints = geometry.maskPoints.map { $0.clamped() }
+            }
+            surface.additionalMaskPaths = geometry.additionalMaskPaths?
+                .prefix(7)
+                .map { path in
+                    ProjectionMaskPath(
+                        id: path.id,
+                        name: path.name,
+                        operation: path.operation,
+                        points: Array(path.points.prefix(32))
+                    )
+                }
+            surface.maskFeather = geometry.maskFeather.map { min(max($0.isFinite ? $0 : 0, 0), 0.2) }
+            surface.maskExpansion = geometry.maskExpansion.map { min(max($0.isFinite ? $0 : 0, -0.2), 0.2) }
+            surface.meshWarp = geometry.meshWarp?.sanitized()
         }
-        commit(layers: stagedLayers, surfaces: stagedSurfaces)
+        surface.sourcePath = state.sourcePath
+        surface.usesLayerStack = state.usesLayerStack
+        surface.isVisible = state.isVisible
+        surface.isBlackout = state.isBlackout
+        surface.isMaskInverted = state.isMaskInverted
+        surface.brightness = min(max(state.brightness.isFinite ? state.brightness : 1, 0), 1)
+        surface.opacity = min(max(state.opacity.isFinite ? state.opacity : 1, 0), 1)
+        surface.colorCorrection = state.colorCorrection?.sanitized()
+        surface.effectStack = state.effectStack?
+            .prefix(SurfaceEffect.maximumStackSize)
+            .map { $0.sanitized() }
+        surface.contentTransform = state.contentTransform?.sanitized()
+        surface.alphaMaskPath = state.alphaMaskPath
+        surface.alphaMaskChannel = state.alphaMaskChannel
+        if let outputID = surface.outputID, !outputs.contains(where: { $0.id == outputID }) {
+            surface.outputID = nil
+        }
+        return surface
+    }
+
+    private func makeRestoredSurfaces(for scene: ScenePreset) -> [ProjectionSurface] {
+        if scene.surfaceSetIsComplete == true {
+            return scene.surfaces.compactMap { state in
+                guard let original = surfaces.first(where: { $0.id == state.surfaceID })
+                        ?? state.surfaceSnapshot else { return nil }
+                return applying(state, to: original)
+            }
+        }
+
+        var restored = surfaces
+        for state in scene.surfaces {
+            guard let index = restored.firstIndex(where: { $0.id == state.surfaceID }) else { continue }
+            restored[index] = applying(state, to: restored[index])
+        }
+        return restored
     }
 
     private func stopStagedPreviewSources() {
@@ -2766,6 +3036,9 @@ final class RenderSession: ObservableObject {
             if let delay = saved.audioDelayMilliseconds { source.setAudioDelayMilliseconds(delay) }
             if let isLooping = saved.isLooping { source.setLooping(isLooping) }
             if let playbackRate = saved.playbackRate { source.setPlaybackRate(playbackRate) }
+            if let playbackRange = saved.playbackRange {
+                source.setPlaybackRange(playbackRange, persistPreference: false)
+            }
             source.restorePlayback(isPlaying: saved.isPlaying, at: saved.playbackTime)
             return RenderLayer(
                 id: saved.id,
@@ -2775,6 +3048,7 @@ final class RenderSession: ObservableObject {
                 isSolo: saved.isSolo ?? false,
                 isLocked: saved.isLocked ?? false,
                 opacity: saved.opacity,
+                groupName: saved.groupName,
                 contentTransform: saved.contentTransform,
                 effectStack: saved.effectStack
             )
@@ -2785,6 +3059,9 @@ final class RenderSession: ObservableObject {
             source.setAudioDelayMilliseconds(saved.audioDelayMilliseconds)
             if let isLooping = saved.isLooping { source.setLooping(isLooping) }
             if let playbackRate = saved.playbackRate { source.setPlaybackRate(playbackRate) }
+            if let playbackRange = saved.playbackRange {
+                source.setPlaybackRange(playbackRange, persistPreference: false)
+            }
             if let isPlaying = saved.isPlaying, let playbackTime = saved.playbackTime {
                 source.restorePlayback(isPlaying: isPlaying, at: playbackTime)
             }
@@ -2819,6 +3096,8 @@ final class RenderSession: ObservableObject {
             surface.additionalMaskPaths = maskPaths.isEmpty ? nil : maskPaths
             surface.contentTransform = surface.contentTransform?.sanitized()
             surface.maskFeather = min(max(surface.maskFeather ?? 0, 0), 0.05)
+            let maskExpansion = surface.maskExpansion ?? 0
+            surface.maskExpansion = min(max(maskExpansion.isFinite ? maskExpansion : 0, -0.1), 0.1)
             surface.meshWarp = surface.meshWarp?.sanitized()
             guard surface.hasUsableGeometry else { return nil }
             surface.brightness = min(max(surface.brightness, 0), 1)
@@ -2838,11 +3117,13 @@ final class RenderSession: ObservableObject {
             layers: renderLayers,
             sourceCatalog: renderSourceCatalog,
             surfaces: renderSurfaces,
-            outputs: renderOutputs,
             isBlackout: renderBlackout,
             outputIntensity: renderOutputIntensity,
             calibrationPattern: renderCalibrationPattern,
-            surfaceTransitionOpacityByID: renderSurfaceTransitionOpacityByID
+            surfaceTransitionOpacityByID: renderSurfaceTransitionOpacityByID,
+            maximumVisibleSurfaces: renderMaximumVisibleSurfaces,
+            maximumActiveLayers: renderMaximumActiveLayers,
+            visualEffectsEnabled: renderVisualEffectsEnabled
         )
     }
 
@@ -2851,24 +3132,7 @@ final class RenderSession: ObservableObject {
         let fittedCorners = fitCornersToCanvas(corners)
         guard ProjectiveTransform.isConvexQuad(fittedCorners), surface.corners != fittedCorners else { return }
         surface.corners = fittedCorners
-        if let oldGrid = original.meshGridPoints, let existingWarp = original.meshWarp?.sanitized() {
-            var meshWarp = existingWarp
-            let divisions = meshWarp.subdivisionCount
-            let side = divisions + 1
-            let interior = divisions - 1
-            for index in meshWarp.controlOffsets.indices {
-                let row = index / interior + 1
-                let column = index % interior + 1
-                let sourcePoint = NormalizedPoint(Double(column) / Double(divisions), Double(row) / Double(divisions))
-                let gridIndex = row * side + column
-                guard let newBase = ProjectiveTransform.sourceToOutput(sourcePoint, corners: fittedCorners),
-                      oldGrid.indices.contains(gridIndex),
-                      let oldWarpedSource = ProjectiveTransform.outputToSource(oldGrid[gridIndex], corners: original.corners),
-                      let newWarped = ProjectiveTransform.sourceToOutput(oldWarpedSource, corners: fittedCorners) else { return }
-                meshWarp.controlOffsets[index] = NormalizedPoint(newWarped.x - newBase.x, newWarped.y - newBase.y)
-            }
-            surface.meshWarp = meshWarp.sanitized()
-        }
+        surface.meshWarp = nil
         guard surface.hasUsableGeometry else { return }
         recordGeometryChange()
         updateSurface(surface)
@@ -2935,6 +3199,8 @@ final class RenderSession: ObservableObject {
             restored.corners = geometry.corners
             restored.maskPoints = geometry.maskPoints
             restored.additionalMaskPaths = geometry.additionalMaskPaths.isEmpty ? nil : geometry.additionalMaskPaths
+            restored.alphaMaskPath = geometry.alphaMaskPath
+            restored.alphaMaskChannel = geometry.alphaMaskChannel
             restored.meshWarp = geometry.meshWarp
             restored.contentTransform = geometry.contentTransform
             return restored
@@ -2967,7 +3233,7 @@ final class RenderSession: ObservableObject {
         }
         lock.lock()
         renderLayers = layers
-        renderSurfaces = surfaces
+        renderSurfaces = surfaces.map(RenderSurface.init)
         renderSurfaceTransitionOpacityByID = surfaceTransitionOpacityByID
         if let blackout { renderBlackout = blackout }
         if let calibration { renderCalibrationPattern = calibration }
