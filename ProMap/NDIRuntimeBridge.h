@@ -33,6 +33,7 @@ typedef struct {
 int32_t ProMapNDIInitialize(void);
 const char *ProMapNDIStatusMessage(int32_t status);
 void *ProMapNDIFindCreate(void);
+void *ProMapNDIFindCreateWithExtraIPs(const char *extraIPs);
 void ProMapNDIFindDestroy(void *finder);
 bool ProMapNDIFindWaitForSources(void *finder, uint32_t timeoutMilliseconds);
 int32_t ProMapNDIFindCopySources(void *finder);

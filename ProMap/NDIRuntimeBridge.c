@@ -82,8 +82,14 @@ const char *ProMapNDIStatusMessage(int32_t status) {
 }
 
 void *ProMapNDIFindCreate(void) {
+    return ProMapNDIFindCreateWithExtraIPs(NULL);
+}
+
+void *ProMapNDIFindCreateWithExtraIPs(const char *extraIPs) {
     if (!ProMapNDILoadLibrary() || !gNDI->NDIlib_find_create_v2) return NULL;
-    return gNDI->NDIlib_find_create_v2(NULL);
+    NDIlib_find_create_t settings = {0};
+    settings.p_extra_ips = extraIPs;
+    return gNDI->NDIlib_find_create_v2(&settings);
 }
 
 void ProMapNDIFindDestroy(void *finder) {
@@ -273,6 +279,12 @@ typedef struct {
 } ProMapNDIRuntimeSource;
 
 typedef struct {
+    const char *groups;
+    bool showLocalSources;
+    const char *extraIPs;
+} ProMapNDIRuntimeFindSettings;
+
+typedef struct {
     int32_t width;
     int32_t height;
     int32_t fourCC;
@@ -315,6 +327,7 @@ typedef struct {
 } ProMapNDIRuntimeSendSettings;
 
 _Static_assert(sizeof(ProMapNDIRuntimeSource) == 16, "Unexpected NDI source ABI");
+_Static_assert(sizeof(ProMapNDIRuntimeFindSettings) == 24, "Unexpected NDI find settings ABI");
 _Static_assert(sizeof(ProMapNDIRuntimeReceiverSettings) == 40, "Unexpected NDI receiver settings ABI");
 _Static_assert(sizeof(ProMapNDIRuntimeVideoFrame) == 72, "Unexpected NDI video frame ABI");
 _Static_assert(offsetof(ProMapNDIRuntimeVideoFrame, data) == 40, "Unexpected NDI video frame data offset");
@@ -432,8 +445,15 @@ const char *ProMapNDIStatusMessage(int32_t status) {
 }
 
 void *ProMapNDIFindCreate(void) {
+    return ProMapNDIFindCreateWithExtraIPs(NULL);
+}
+
+void *ProMapNDIFindCreateWithExtraIPs(const char *extraIPs) {
     if (!ProMapNDILoadLibrary()) return NULL;
-    return gNDI.findCreate(NULL);
+    ProMapNDIRuntimeFindSettings settings = {0};
+    settings.showLocalSources = true;
+    settings.extraIPs = extraIPs;
+    return gNDI.findCreate(&settings);
 }
 
 void ProMapNDIFindDestroy(void *finder) {
@@ -600,6 +620,7 @@ const char *ProMapNDIStatusMessage(int32_t status) {
     return "NDI SDK headers were not available when ProMap was built. Install the NDI SDK and rebuild to enable NDI inputs.";
 }
 void *ProMapNDIFindCreate(void) { return NULL; }
+void *ProMapNDIFindCreateWithExtraIPs(const char *extraIPs) { (void)extraIPs; return NULL; }
 void ProMapNDIFindDestroy(void *finder) { (void)finder; }
 bool ProMapNDIFindWaitForSources(void *finder, uint32_t timeoutMilliseconds) {
     (void)finder; (void)timeoutMilliseconds; return false;

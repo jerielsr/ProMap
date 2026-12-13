@@ -1,0 +1,745 @@
+import AppKit
+import Combine
+import Foundation
+import UniformTypeIdentifiers
+
+struct PhysicalDisplay: Identifiable, Equatable {
+    var id: String
+    var name: String
+    var width: Int
+    var height: Int
+    var refreshRate: Double
+    var isConnected: Bool { true }
+}
+
+@MainActor
+final class ProjectStore: ObservableObject {
+    @Published var document = ProjectDocument() {
+        didSet { scheduleAutosave() }
+    }
+    @Published var selectedSurfaceID: UUID?
+    @Published var selectedOutputID = ProjectionOutput.mainID
+    @Published var selectedMediaID: UUID?
+    @Published var isBlackout = true
+    @Published var isFrozen = false
+    @Published var calibrationPattern: CalibrationPattern = .off {
+        didSet { if calibrationPattern == .off { stopSurfaceFlash() } }
+    }
+    @Published var calibrationFlashingSurfaceID: UUID?
+    @Published var calibrationFlashIsOn = true
+    @Published var previewSceneID: UUID?
+    @Published var transitionOverlay: Double = 1
+    @Published var transitionProgress: Double = 1
+    @Published var transitionStyle: TransitionStyle = .cut
+    @Published var transitionDirection: WipeDirection = .leftToRight
+    @Published var transitionColor: CodableColor = .black
+    @Published var transitionFrom: [SurfaceSceneState] = []
+    @Published var statusMessage = "Ready"
+    @Published var recoveryAvailable = false
+    @Published var cueIndex: Int = -1
+    @Published private(set) var physicalDisplays: [PhysicalDisplay] = []
+
+    private var autosaveWork: DispatchWorkItem?
+    private var transitionWork: DispatchWorkItem?
+    private var transitionGeneration = 0
+    private var cueAdvanceWork: DispatchWorkItem?
+    private var cueAdvanceGeneration = 0
+    private var maskFadeWork: [UUID: DispatchWorkItem] = [:]
+    private var maskFadeGeneration: [UUID: Int] = [:]
+    private var isLoading = false
+    private var currentProjectURL: URL?
+    private var displayObserver: NSObjectProtocol?
+    private var calibrationFlashTimer: DispatchSourceTimer?
+
+    init() {
+        selectedSurfaceID = document.surfaces.first?.id
+        refreshPhysicalDisplays()
+        displayObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refreshPhysicalDisplays() }
+        }
+    }
+
+    deinit {
+        if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
+        calibrationFlashTimer?.cancel()
+    }
+
+    var selectedSurface: ProjectionSurface? {
+        document.surfaces.first(where: { $0.id == selectedSurfaceID })
+    }
+
+    var selectedOutput: ProjectionOutput? {
+        document.outputs.first(where: { $0.id == selectedOutputID })
+    }
+
+    var surfacesForSelectedOutput: [ProjectionSurface] {
+        document.surfaces.filter { $0.outputID == selectedOutputID }
+    }
+
+    func selectOutput(_ id: UUID) {
+        selectedOutputID = id
+        if !surfacesForSelectedOutput.contains(where: { $0.id == selectedSurfaceID }) {
+            selectedSurfaceID = surfacesForSelectedOutput.first?.id
+        }
+    }
+
+    private func refreshPhysicalDisplays() {
+        physicalDisplays = NSScreen.screens.compactMap { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            let displayID = CGDirectDisplayID(number.uint32Value)
+            let mode = CGDisplayCopyDisplayMode(displayID)
+            let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue()
+            let id = uuid.map { CFUUIDCreateString(nil, $0)! as String } ?? number.stringValue
+            return PhysicalDisplay(
+                id: id,
+                name: screen.localizedName,
+                width: mode.map { Int($0.width) } ?? Int(screen.frame.width),
+                height: mode.map { Int($0.height) } ?? Int(screen.frame.height),
+                refreshRate: mode?.refreshRate ?? 0
+            )
+        }
+    }
+
+    func importMedia() {
+        let panel = NSOpenPanel()
+        panel.title = "Import media"
+        panel.prompt = "Import"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.movie, .image]
+        guard panel.runModal() == .OK else { return }
+        importMedia(urls: panel.urls)
+    }
+
+    func importMedia(urls: [URL]) {
+        var added: [MediaAsset] = []
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "tif", "tiff", "gif", "bmp"]
+            guard imageExtensions.contains(ext) || UTType(filenameExtension: ext)?.conforms(to: .movie) == true else {
+                statusMessage = "Skipped unsupported file: \(url.lastPathComponent)"
+                continue
+            }
+            let kind: MediaKind = imageExtensions.contains(ext) ? .image : .video
+            let asset = MediaAsset(id: UUID(), name: url.deletingPathExtension().lastPathComponent,
+                                   kind: kind, path: url.path)
+            added.append(asset)
+        }
+        guard !added.isEmpty else { return }
+        document.media.append(contentsOf: added)
+        selectedMediaID = added.first?.id
+        statusMessage = "Imported \(added.count) media item\(added.count == 1 ? "" : "s")"
+    }
+
+    func addNDISource(name: String, url: String = "") {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return }
+        let asset = MediaAsset(name: cleanName, kind: .ndi, path: cleanName, ndiURL: url)
+        document.media.append(asset)
+        selectedMediaID = asset.id
+        statusMessage = "Added NDI source: \(cleanName)"
+    }
+
+    func selectMedia(_ id: UUID, assign: Bool = true) {
+        selectedMediaID = id
+        guard assign, let surfaceID = selectedSurfaceID,
+              let media = document.media.first(where: { $0.id == id }) else { return }
+        updateSurface(surfaceID) { surface in
+            surface.sourceID = media.id
+            surface.isVisible = true
+        }
+        isBlackout = false
+        statusMessage = "Showing \(media.name)"
+    }
+
+    func addSurface() {
+        let count = document.surfaces.filter { $0.outputID == selectedOutputID }.count + 1
+        let surface = ProjectionSurface(name: "Surface \(count)", outputID: selectedOutputID)
+        document.surfaces.append(surface)
+        selectedSurfaceID = surface.id
+        statusMessage = "Added \(surface.name)"
+    }
+
+    func duplicateSurface(_ id: UUID) {
+        guard let original = document.surfaces.first(where: { $0.id == id }) else { return }
+        var copy = original
+        copy.id = UUID()
+        copy.name += " Copy"
+        copy.triggerToken = UUID().uuidString.lowercased()
+        copy.isLocked = false
+        copy.corners = copy.corners.map { MappingPoint($0.x + 0.02, $0.y + 0.02).clamped(to: -0.25...1.25) }
+        copy.masks = copy.masks.map { mask in
+            var value = mask
+            value.id = UUID()
+            value.triggerToken = UUID().uuidString.lowercased()
+            return value
+        }
+        document.surfaces.append(copy)
+        selectedSurfaceID = copy.id
+    }
+
+    func deleteSurface(_ id: UUID) {
+        guard document.surfaces.count > 1 else { return }
+        document.surfaces.removeAll { $0.id == id }
+        selectedSurfaceID = document.surfaces.first(where: { $0.outputID == selectedOutputID })?.id
+    }
+
+    func updateSurface(_ id: UUID, _ update: (inout ProjectionSurface) -> Void) {
+        guard let index = document.surfaces.firstIndex(where: { $0.id == id }) else { return }
+        var surface = document.surfaces[index]
+        update(&surface)
+        surface.sanitize()
+        document.surfaces[index] = surface
+    }
+
+    func updateSettings(_ update: (inout ProMapSettings) -> Void) {
+        update(&document.settings)
+    }
+
+    func updateOutput(_ id: UUID, _ update: (inout ProjectionOutput) -> Void) {
+        guard let index = document.outputs.firstIndex(where: { $0.id == id }) else { return }
+        update(&document.outputs[index])
+        document.outputs[index].sanitize()
+    }
+
+    func removeMedia(_ id: UUID) {
+        document.media.removeAll { $0.id == id }
+        for surfaceID in document.surfaces.map(\.id) {
+            updateSurface(surfaceID) { surface in
+                if surface.sourceID == id { surface.sourceID = nil }
+            }
+        }
+        if selectedMediaID == id { selectedMediaID = nil }
+    }
+
+    func updateMask(surfaceID: UUID, maskID: UUID, _ update: (inout MappingMask) -> Void) {
+        updateSurface(surfaceID) { surface in
+            guard let index = surface.masks.firstIndex(where: { $0.id == maskID }) else { return }
+            update(&surface.masks[index])
+        }
+    }
+
+    func removeMask(surfaceID: UUID, maskID: UUID) {
+        updateSurface(surfaceID) { $0.masks.removeAll { $0.id == maskID } }
+    }
+
+    func updateGlobalExclusion(_ id: UUID, _ update: (inout MappingMask) -> Void) {
+        guard let index = document.globalExclusions.firstIndex(where: { $0.id == id }) else { return }
+        update(&document.globalExclusions[index])
+    }
+
+    func fadeMask(_ id: UUID, enabled: Bool, duration: Double) {
+        guard let starting = mask(withID: id) else { return }
+        maskFadeWork[id]?.cancel()
+        let generation = (maskFadeGeneration[id] ?? 0) + 1
+        maskFadeGeneration[id] = generation
+        let from = enabled && !starting.isEnabled ? 0 : starting.strength
+        if enabled {
+            setMaskEnabled(id, true)
+            setMaskStrength(id, from)
+        }
+        let to = enabled ? 1.0 : 0.0
+        let seconds = min(max(duration, 0), 10)
+        guard seconds > 0 else { setMaskStrength(id, to); return }
+        let steps = max(1, Int((seconds * 30).rounded()))
+        for step in 1...steps {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.maskFadeGeneration[id] == generation else { return }
+                let progress = Double(step) / Double(steps)
+                self.setMaskStrength(id, from + (to - from) * progress)
+                if step == steps {
+                    if !enabled { self.setMaskEnabled(id, false) }
+                    self.maskFadeWork[id] = nil
+                }
+            }
+            maskFadeWork[id] = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds * Double(step) / Double(steps), execute: work)
+        }
+    }
+
+    private func mask(withID id: UUID) -> MappingMask? {
+        if let mask = document.globalExclusions.first(where: { $0.id == id }) { return mask }
+        return document.surfaces.lazy.flatMap(\.masks).first(where: { $0.id == id })
+    }
+
+    private func setMaskEnabled(_ id: UUID, _ enabled: Bool) {
+        if let index = document.globalExclusions.firstIndex(where: { $0.id == id }) {
+            document.globalExclusions[index].isEnabled = enabled
+            return
+        }
+        for surface in document.surfaces where surface.masks.contains(where: { $0.id == id }) {
+            updateMask(surfaceID: surface.id, maskID: id) { $0.isEnabled = enabled }
+            return
+        }
+    }
+
+    private func setMaskStrength(_ id: UUID, _ strength: Double) {
+        if let index = document.globalExclusions.firstIndex(where: { $0.id == id }) {
+            document.globalExclusions[index].strength = min(max(strength, 0), 1)
+            return
+        }
+        for surface in document.surfaces where surface.masks.contains(where: { $0.id == id }) {
+            updateMask(surfaceID: surface.id, maskID: id) { $0.strength = min(max(strength, 0), 1) }
+            return
+        }
+    }
+
+    func updateCorner(surfaceID: UUID, index: Int, point: MappingPoint) {
+        updateSurface(surfaceID) { surface in
+            guard surface.corners.indices.contains(index), !surface.isLocked, !document.settings.mappingLocked else { return }
+            surface.corners[index] = point.clamped(to: -0.25...1.25)
+        }
+    }
+
+    func moveSurface(_ id: UUID, dx: Double, dy: Double) {
+        updateSurface(id) { surface in
+            guard !surface.isLocked, !document.settings.mappingLocked else { return }
+            surface.corners = surface.corners.map { MappingPoint($0.x + dx, $0.y + dy).clamped(to: -0.25...1.25) }
+        }
+    }
+
+    func scaleSurface(_ id: UUID, by factor: Double) {
+        updateSurface(id) { surface in
+            guard !surface.isLocked, !document.settings.mappingLocked, surface.corners.count == 4 else { return }
+            let center = MappingPoint(surface.corners.map(\.x).reduce(0, +) / 4,
+                                      surface.corners.map(\.y).reduce(0, +) / 4)
+            surface.corners = surface.corners.map { point in
+                MappingPoint(center.x + (point.x - center.x) * factor,
+                             center.y + (point.y - center.y) * factor).clamped(to: -0.25...1.25)
+            }
+        }
+    }
+
+    func rotateSurface(_ id: UUID, degrees: Double) {
+        let radians = degrees * .pi / 180
+        updateSurface(id) { surface in
+            guard !surface.isLocked, !document.settings.mappingLocked, surface.corners.count == 4 else { return }
+            let center = MappingPoint(surface.corners.map(\.x).reduce(0, +) / 4,
+                                      surface.corners.map(\.y).reduce(0, +) / 4)
+            surface.corners = surface.corners.map { point in
+                let x = point.x - center.x
+                let y = point.y - center.y
+                return MappingPoint(center.x + x * cos(radians) - y * sin(radians),
+                                    center.y + x * sin(radians) + y * cos(radians)).clamped(to: -0.25...1.25)
+            }
+        }
+    }
+
+    func resetCorners(_ id: UUID) {
+        updateSurface(id) { surface in
+            guard !surface.isLocked, !document.settings.mappingLocked else { return }
+            surface.corners = [MappingPoint(0.08, 0.08), MappingPoint(0.92, 0.08),
+                               MappingPoint(0.92, 0.92), MappingPoint(0.08, 0.92)]
+        }
+    }
+
+    func resetCorner(surfaceID: UUID, index: Int) {
+        let defaults = [MappingPoint(0.08, 0.08), MappingPoint(0.92, 0.08),
+                        MappingPoint(0.92, 0.92), MappingPoint(0.08, 0.92)]
+        guard defaults.indices.contains(index) else { return }
+        updateSurface(surfaceID) { surface in
+            guard !surface.isLocked, !document.settings.mappingLocked,
+                  surface.corners.indices.contains(index) else { return }
+            surface.corners[index] = defaults[index]
+        }
+    }
+
+    func addMask(to surfaceID: UUID, role: MaskRole) {
+        updateSurface(surfaceID) { surface in
+            let count = surface.masks.filter { $0.role == role }.count + 1
+            surface.masks.append(.rectangle(name: "\(role.title) \(count)", role: role))
+        }
+    }
+
+    func addGlobalExclusion() {
+        let count = document.globalExclusions.count + 1
+        var mask = MappingMask.rectangle(name: "Exclusion \(count)", role: .output)
+        mask.points = [MappingPoint(0.4, 0.35), MappingPoint(0.6, 0.35),
+                       MappingPoint(0.6, 0.65), MappingPoint(0.4, 0.65)]
+        document.globalExclusions.append(mask)
+    }
+
+    func addOutput(name: String, width: Int = 1920, height: Int = 1080) {
+        let output = ProjectionOutput(name: name, width: width, height: height)
+        document.outputs.append(output)
+        selectedOutputID = output.id
+        let surface = ProjectionSurface(name: "Surface 1", outputID: output.id)
+        document.surfaces.append(surface)
+        selectedSurfaceID = surface.id
+    }
+
+    func removeOutput(_ id: UUID) {
+        guard document.outputs.count > 1 else { return }
+        let fallbackID = document.outputs.first(where: { $0.id != id })?.id ?? ProjectionOutput.mainID
+        document.outputs.removeAll { $0.id == id }
+        for surfaceID in document.surfaces.filter({ $0.outputID == id }).map(\.id) {
+            updateSurface(surfaceID) { $0.outputID = fallbackID }
+        }
+        if selectedOutputID == id {
+            selectedOutputID = fallbackID
+            selectedSurfaceID = surfacesForSelectedOutput.first?.id
+        }
+    }
+
+    func setBlackout(_ value: Bool) {
+        isBlackout = value
+        statusMessage = value ? "Output blacked out" : "Output active"
+    }
+
+    func previewScene(_ id: UUID?) {
+        if let id, !document.scenes.contains(where: { $0.id == id }) { return }
+        previewSceneID = id
+    }
+
+    func toggleSurfaceFlash(_ surfaceID: UUID) {
+        if calibrationFlashingSurfaceID == surfaceID {
+            stopSurfaceFlash()
+            return
+        }
+        calibrationFlashTimer?.cancel()
+        calibrationFlashingSurfaceID = surfaceID
+        calibrationFlashIsOn = true
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(350), repeating: .milliseconds(700))
+        timer.setEventHandler { [weak self] in self?.calibrationFlashIsOn.toggle() }
+        calibrationFlashTimer = timer
+        timer.resume()
+    }
+
+    private func stopSurfaceFlash() {
+        calibrationFlashTimer?.cancel()
+        calibrationFlashTimer = nil
+        calibrationFlashingSurfaceID = nil
+        calibrationFlashIsOn = true
+    }
+
+    func clearOutput() {
+        isBlackout = true
+        document.surfaces = document.surfaces.map { surface in
+            var value = surface
+            value.sourceID = nil
+            return value
+        }
+        statusMessage = "Output cleared"
+    }
+
+    func captureScene(name: String? = nil) {
+        let sceneName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let states = document.surfaces.map {
+            SurfaceSceneState(surfaceID: $0.id, sourceID: $0.sourceID, isVisible: $0.isVisible, opacity: $0.opacity)
+        }
+        let scene = ProjectionScene(name: sceneName?.isEmpty == false ? sceneName! : "Scene \(document.scenes.count + 1)",
+                                    surfaceStates: states,
+                                    duration: document.settings.defaultTransitionDuration)
+        document.scenes.append(scene)
+        statusMessage = "Captured \(scene.name)"
+    }
+
+    func recallScene(_ id: UUID, duration: Double? = nil) {
+        guard let scene = document.scenes.first(where: { $0.id == id }) else { return }
+        previewSceneID = nil
+        let transitionDuration = min(max(duration ?? scene.duration, 0), 10)
+        transitionGeneration &+= 1
+        let generation = transitionGeneration
+        transitionWork?.cancel()
+        transitionOverlay = 1
+        transitionProgress = 1
+        transitionFrom = []
+        transitionDirection = scene.wipeDirection
+        transitionColor = scene.dipColor
+        if scene.transition == .cut || transitionDuration == 0 {
+            apply(scene)
+            transitionStyle = .cut
+            isBlackout = false
+            statusMessage = "Took \(scene.name)"
+            return
+        }
+        if scene.transition == .fadeThroughBlack {
+            transitionStyle = .fadeThroughBlack
+            let steps = 18
+            let interval = transitionDuration / Double(steps * 2)
+            for step in 1...steps {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.transitionGeneration == generation else { return }
+                    self.transitionOverlay = 1 - Double(step) / Double(steps)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + interval * Double(step), execute: work)
+            }
+            let midpoint = DispatchWorkItem { [weak self] in
+                guard let self, self.transitionGeneration == generation else { return }
+                self.apply(scene)
+                self.isBlackout = false
+                for step in 1...steps {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, self.transitionGeneration == generation else { return }
+                        self.transitionOverlay = Double(step) / Double(steps)
+                        if step == steps { self.transitionStyle = .cut }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + interval * Double(step), execute: work)
+                }
+                self.statusMessage = "Took \(scene.name)"
+            }
+            transitionWork = midpoint
+            DispatchQueue.main.asyncAfter(deadline: .now() + transitionDuration / 2, execute: midpoint)
+            return
+        }
+
+        transitionFrom = document.surfaces.map {
+            SurfaceSceneState(surfaceID: $0.id, sourceID: $0.sourceID, isVisible: $0.isVisible, opacity: $0.opacity)
+        }
+        transitionStyle = scene.transition
+        transitionProgress = 0
+        apply(scene)
+        isBlackout = false
+        let steps = max(1, Int((transitionDuration * 30).rounded()))
+        for step in 1...steps {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.transitionGeneration == generation else { return }
+                self.transitionProgress = Double(step) / Double(steps)
+                if step == steps {
+                    self.transitionFrom = []
+                    self.transitionStyle = .cut
+                    self.transitionProgress = 1
+                    self.statusMessage = "Took \(scene.name)"
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + transitionDuration * Double(step) / Double(steps), execute: work)
+        }
+    }
+
+    private func apply(_ scene: ProjectionScene) {
+        for state in scene.surfaceStates {
+            updateSurface(state.surfaceID) { surface in
+                surface.sourceID = state.sourceID
+                surface.isVisible = state.isVisible
+                surface.opacity = state.opacity
+            }
+        }
+    }
+
+    func addCue(for scene: ProjectionScene) {
+        document.cues.append(ProjectionCue(name: scene.name, sceneID: scene.id))
+        statusMessage = "Added cue: \(scene.name)"
+    }
+
+    func removeCue(_ id: UUID) {
+        guard document.cues.contains(where: { $0.id == id }) else { return }
+        let activeCueID = document.cues.indices.contains(cueIndex) ? document.cues[cueIndex].id : nil
+        document.cues.removeAll { $0.id == id }
+        if activeCueID == id {
+            cancelCueAdvance()
+            cueIndex = -1
+        } else if let activeCueID {
+            cueIndex = document.cues.firstIndex(where: { $0.id == activeCueID }) ?? -1
+        }
+        statusMessage = "Removed cue"
+    }
+
+    func goToCue(_ index: Int, duration: Double? = nil) {
+        guard document.cues.indices.contains(index) else { return }
+        cancelCueAdvance()
+        let generation = cueAdvanceGeneration
+        cueIndex = index
+        let cue = document.cues[index]
+        recallScene(cue.sceneID, duration: duration ?? cue.transitionDuration)
+        if let waitSeconds = cue.waitSeconds, waitSeconds.isFinite, waitSeconds > 0 {
+            let cueID = cue.id
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.cueAdvanceGeneration == generation,
+                      let currentIndex = self.document.cues.firstIndex(where: { $0.id == cueID }),
+                      self.cueIndex == currentIndex else { return }
+                self.cueAdvanceWork = nil
+                self.finishCue(at: currentIndex)
+            }
+            cueAdvanceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + min(waitSeconds, 3600), execute: work)
+        }
+    }
+
+    func nextCue() {
+        guard !document.cues.isEmpty else { return }
+        let nextIndex = cueIndex < 0 ? 0 : cueIndex + 1
+        if document.cues.indices.contains(nextIndex) {
+            goToCue(nextIndex)
+        } else {
+            cancelCueAdvance()
+            applyCueEndBehavior(for: document.cues[max(0, min(cueIndex, document.cues.count - 1))])
+        }
+    }
+
+    func previousCue() {
+        guard !document.cues.isEmpty else { return }
+        goToCue(max(cueIndex - 1, 0))
+    }
+
+    private func finishCue(at index: Int) {
+        guard document.cues.indices.contains(index) else { return }
+        let nextIndex = index + 1
+        if document.cues.indices.contains(nextIndex) {
+            goToCue(nextIndex)
+        } else {
+            applyCueEndBehavior(for: document.cues[index])
+        }
+    }
+
+    private func applyCueEndBehavior(for cue: ProjectionCue) {
+        switch cue.endBehavior {
+        case .hold:
+            statusMessage = "Cue list complete · \(cue.name)"
+        case .loop:
+            goToCue(0)
+        case .blackout:
+            setBlackout(true)
+            statusMessage = "Cue list complete · output blacked out"
+        }
+    }
+
+    private func cancelCueAdvance() {
+        cueAdvanceGeneration &+= 1
+        cueAdvanceWork?.cancel()
+        cueAdvanceWork = nil
+    }
+
+    @discardableResult
+    func trigger(token: String, fadeDuration: Double? = nil) -> Bool {
+        if let source = document.media.first(where: { $0.triggerToken == token }) {
+            let target = selectedSurfaceID ?? surfacesForSelectedOutput.first?.id
+            if let target {
+                updateSurface(target) { $0.sourceID = source.id; $0.isVisible = true }
+                isBlackout = false
+                selectedMediaID = source.id
+                statusMessage = "Triggered \(source.name)"
+                return true
+            }
+        }
+        if let surface = document.surfaces.first(where: { $0.triggerToken == token }) {
+            updateSurface(surface.id) { $0.isVisible.toggle() }
+            statusMessage = "Toggled \(surface.name)"
+            return true
+        }
+        for surface in document.surfaces {
+            if let mask = surface.masks.first(where: { $0.triggerToken == token }) {
+                if let fadeDuration {
+                    fadeMask(mask.id, enabled: !mask.isEnabled || mask.strength <= 0.001, duration: fadeDuration)
+                } else {
+                    updateSurface(surface.id) { target in
+                        guard let index = target.masks.firstIndex(where: { $0.id == mask.id }) else { return }
+                        target.masks[index].isEnabled.toggle()
+                    }
+                }
+                return true
+            }
+        }
+        if let exclusion = document.globalExclusions.first(where: { $0.triggerToken == token }),
+           let index = document.globalExclusions.firstIndex(where: { $0.id == exclusion.id }) {
+            if let fadeDuration {
+                fadeMask(exclusion.id, enabled: !exclusion.isEnabled || exclusion.strength <= 0.001, duration: fadeDuration)
+            } else {
+                document.globalExclusions[index].isEnabled.toggle()
+            }
+            return true
+        }
+        if let scene = document.scenes.first(where: { $0.triggerToken == token }) {
+            recallScene(scene.id, duration: fadeDuration)
+            return true
+        }
+        if let cueIndex = document.cues.firstIndex(where: { $0.triggerToken == token }) {
+            goToCue(cueIndex, duration: fadeDuration)
+            return true
+        }
+        return false
+    }
+
+    func saveProject() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(document.name).promap"
+        panel.allowedContentTypes = [UTType(filenameExtension: "promap") ?? .json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try writeProject(to: url)
+            currentProjectURL = url
+            statusMessage = "Saved \(url.lastPathComponent)"
+        } catch { statusMessage = "Save failed: \(error.localizedDescription)" }
+    }
+
+    func openProject() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "promap") ?? .json, .json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            var loaded = try JSONDecoder().decode(ProjectDocument.self, from: Data(contentsOf: url))
+            loaded.sanitize()
+            cancelCueAdvance()
+            isLoading = true
+            document = loaded
+            isLoading = false
+            selectedOutputID = document.outputs.first?.id ?? ProjectionOutput.mainID
+            selectedSurfaceID = surfacesForSelectedOutput.first?.id ?? document.surfaces.first?.id
+            cueIndex = -1
+            previewSceneID = nil
+            currentProjectURL = url
+            statusMessage = "Opened \(url.lastPathComponent)"
+        } catch { statusMessage = "Could not open project: \(error.localizedDescription)" }
+    }
+
+    func newProject() {
+        cancelCueAdvance()
+        document = ProjectDocument()
+        selectedOutputID = ProjectionOutput.mainID
+        selectedSurfaceID = document.surfaces.first?.id
+        selectedMediaID = nil
+        cueIndex = -1
+        previewSceneID = nil
+        isBlackout = true
+        isFrozen = false
+        calibrationPattern = .off
+        statusMessage = "New project"
+    }
+
+    func loadRecovery() {
+        let url = recoveryURL
+        guard let data = try? Data(contentsOf: url),
+              var recovered = try? JSONDecoder().decode(ProjectDocument.self, from: data) else { return }
+        recovered.sanitize()
+        recoveryAvailable = true
+        cancelCueAdvance()
+        document = recovered
+        selectedOutputID = recovered.outputs.first?.id ?? ProjectionOutput.mainID
+        selectedSurfaceID = recovered.surfaces.first?.id
+        cueIndex = -1
+        previewSceneID = nil
+        statusMessage = "Recovered the latest autosaved project"
+    }
+
+    private var recoveryURL: URL {
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ProMap", isDirectory: true)
+        return directory.appendingPathComponent("recovery.promap")
+    }
+
+    private func scheduleAutosave() {
+        guard !isLoading else { return }
+        autosaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            do { try self.writeProject(to: self.recoveryURL) }
+            catch { self.statusMessage = "Autosave failed: \(error.localizedDescription)" }
+        }
+        autosaveWork = work
+        let delay = TimeInterval(min(max(document.settings.autosaveSeconds, 15), 300))
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func writeProject(to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(document).write(to: url, options: .atomic)
+    }
+}

@@ -1,76 +1,19 @@
 # ProMap
 
-ProMap is a native macOS projection-mapping and live-media application for multiple projector outputs. It includes the projection-mapping MVP, a live clip/layer workflow, scene/show persistence and GPU surface-colour effects.
-
-## What works
-
-- Import local images and videos, assign them directly to masks, or explicitly add them as layers.
-- Add live camera or USB video capture sources through AVFoundation, with a low-rate preview thumbnail before assignment.
-- Choose a supported capture resolution and frame rate, see connection state and resume a known source when its device reconnects.
-- Browse imported media in a clip grid, assign a clip directly to the selected mask output, and control video playback.
-- Loop local video clips or play once with the final frame held; recall the loop choice with shows and scenes.
-- Set video in/out points at the playhead, scrub within the active range, step by frames, jump five seconds and set playback speed from 0.5× to 2×; scene and show recall preserve the trim and playback position.
-- Add shader-generated solid colours, animated gradients, starfields, clouds, colour washes, noise and particles, plus checkerboard and alignment-grid visuals for ambient surfaces and calibration without importing a media file.
-- Control source mute and volume from each video clip; video audio starts muted to avoid unexpected playback.
-- Scale all video source levels with the master media volume setting.
-- Route video audio to a selected macOS audio output device.
-- Monitor local-video audio and add a per-file 0–500 ms delay to align it with the picture.
-- Fade per-source video audio with visual opacity during scene transitions.
-- Add quadrilateral, triangle, circle, ellipse and editable polygon projection surfaces; compose complex shapes from multiple masks.
-- Duplicate a configured surface, then adjust the copy independently.
-- Assign a different media source or the layer stack to each surface, so one display can contain separate cross and ceiling outputs.
-- Build a cross or ceiling mask with editable polygons and multiple surfaces, each with its own source, mask and keystone on the same physical output.
-- Drag four output corners for perspective correction, move each edge independently with its canvas handle, adjust individual edge widths, or use symmetric horizontal/vertical keystone steps.
-- Create a Resolume-style vertical layer composition with one clip slot per track; load multiple local or live sources, reorder tracks, and adjust each source's zoom, position, rotation, skew, opacity and effects independently.
-- Search the clip grid by title, media type or live-source metadata, and use persistent Favourites and Recent filters for quick recall.
-- Enable GPU mesh warping with adjustable 2×2 through 6×6 cell grids for curved or irregular surfaces.
-- Enter precise normalized corner and mask coordinates; move, scale, rotate, reset, zoom, pan, snap and undo geometry edits.
-- Shift-select surfaces on one output to move, scale and rotate their mapped geometry as a group.
-- Edit masks in a dedicated canvas mode with larger numbered handles, one-click edge insertion, a numbered vertex selector, precision output-space nudging and contextual vertex removal.
-- Build one mask from multiple included regions, intersection constraints and subtractive cutouts, then edit each path with the numbered vertex tools.
-- Intersect a mask with additional shapes to constrain its visible area.
-- Use an imported image's alpha or luminance channel as a source-space mask.
-- Soften polygon mask edges with a live feather control.
-- Expand or contract polygon masks in source space with a live adjustment control.
-- Add feathered output-space exclusion polygons that remain fixed while mapped surfaces move.
-- Adjust surface brightness, opacity, visibility and blackout independently; lock calibrated geometry.
-- Adjust master output intensity and blackout independently from per-surface controls.
-- Apply live per-surface contrast, saturation, exposure, gamma, RGB gains, grayscale, sepia and invert correction in Metal.
-- Add ordered GPU surface and layer effects: blur, chroma/luma key, brightness, saturation, hue rotation, tint, sharpen, vignette, threshold, grayscale, sepia, invert and pixelation. Built-in soft-focus and green/blue-screen presets are included.
-- Save, apply and delete custom effect-stack presets for reuse across layers and surfaces.
-- Use grid, checkerboard, color bars and surface-outline calibration patterns.
-- Save/load mapping presets, or save/load a show with media paths, layer playback states and named scenes.
-- Use the separate Playback workspace to auto-preview cues, then TAKE them to Program with Cut, Dissolve or Dip to Black transitions and configurable timing.
-- Autosave the active show after changes settle and at a configurable 15-second to 5-minute interval; keep a previous valid recovery snapshot.
-- Open multiple fullscreen physical outputs or virtual 720p, 1080p, 4K or custom-size windows. Right-click an output to close it.
-- Use Performance, Balanced and Full Detail rendering profiles to adjust output frame rate and editor preview refresh/resolution without changing mapping coordinates or projector output resolution.
-- Open Diagnostics to inspect the active GPU, measured Metal frame rate and command time, process CPU and memory, cached texture allocation, media input rates and NDI/Syphon/output status.
-- Optionally publish the currently selected projector output as a named video-only NDI source at up to 30 FPS.
-- Receive two independent NDI video/audio sources when the NDI runtime is installed; assign each input to a different mask on one projector output. NDI clips include an input audio meter, mute/level and A/V delay controls; local videos include a meter and per-file A/V delay.
-- Reuse a bounded pool of Metal-compatible pixel buffers for NDI video frames, dropping frames under temporary GPU backpressure instead of allocating unbounded buffers.
-- Set the output window above the macOS menu bar from **ProMap → Settings**.
-- Optionally enable HTTP and OSC controls for master blackout/intensity, output freeze, per-mask active/blackout/intensity, cue stepping and scene TAKE; both are disabled by default. FreeShow can use GET REST commands on the same Mac, including mask controls by unique name or persistent UUID. Stream Deck/Companion can control freeze and read its state through the local API. Token-protected remote calibration can assign surfaces to outputs, adjust output edge blending, drag keystone corners and mask vertices, set surface brightness, choose calibration patterns, blackout output and take scenes from a phone or tablet on a trusted local network.
-- Optionally learn MIDI note/button controls for blackout, cue stepping and saved-scene TAKE; MIDI input is disabled by default.
-
-The virtual output is a resizable window with a fixed nominal render resolution. It helps develop and preview mappings without a projector, but it does not add a virtual display to macOS. Live Editor's Media Library and Composition panels can be resized by dragging their dividers; ProMap remembers their widths. Choose a startup workspace in **ProMap → Settings → General**, or use **Last Used** to return to the workspace you last selected.
+ProMap is a native macOS projection-mapping application designed around a simple, low-overhead operator workflow for an Intel MacBook Pro. The control window manages media, mapped surfaces, projector windows, calibration, scenes and external triggers. A Metal renderer presents the mapped canvas on a selected physical display.
 
 ## Requirements
 
 - macOS 12 Monterey or later
-- Xcode with the macOS SDK
-- A Metal-capable GPU
+- Xcode with the macOS SDK and Metal Toolchain
+- Intel x86_64 Mac with a Metal-capable GPU (the target is the 2019 16-inch MacBook Pro)
+- Optional: official NDI SDK/runtime for Apple, with its license accepted separately
 
-The deployment target is macOS 12 for the 2019 Intel MacBook Pro. Apple Silicon uses the same renderer code. The renderer prefers a high-performance Metal device, but output performance has not been profiled on the target Intel hardware.
+The Xcode target is built as x86_64. ProMap does not bundle NDI binaries or redistribute NDI SDK components. Without the runtime, local media, mapping and output continue to work.
 
-## Build and run
+## Build
 
-1. Open `ProMap.xcodeproj` in Xcode.
-2. Select the **ProMap** scheme and a Mac destination.
-3. Build and run.
-
-Import media to the left-side clip grid. Choose a mask output as the assignment target, then click a clip to map it to that mask; video clips start playing when assigned. Use a clip's layer button to add a track to the composition grid. Select a layer track, then click another library clip to load it into that track's clip slot. Each track can be positioned, skewed, faded and processed independently; mask corners and vertices place that composition on the physical output. Build a cross from editable polygon masks and map a second source to another mask on the same projector for the ceiling. The **Playback** workspace provides auto-preview, Program/Preview monitors and TAKE transitions. **Diagnostics** reports frame cadence, GPU timing where the Metal driver provides it, CPU use and input status. **ProMap → Settings** contains General, Audio, NDI I/O, Syphon I/O, Network and MIDI pages. The app's File, Workspace, Playback and Output menus provide show, cue and live-output commands. FreeShow URLs for blackout, intensity and per-mask controls are listed under **Settings → Network**.
-
-For a standalone build, use:
+Open `ProMap.xcodeproj`, select the **ProMap** scheme, choose a Mac destination, and build. Or run:
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
@@ -78,20 +21,76 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
 ```
 
-Run the model tests with:
+## Basic operation
 
-```sh
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-  xcodebuild -project ProMap.xcodeproj -scheme ProMap -configuration Debug \
-  -destination 'platform=macOS' test CODE_SIGNING_ALLOWED=NO
+1. Import images and videos from **Sources**. Local video uses AVFoundation; stills are uploaded once to Metal-compatible pixel buffers.
+2. Select a surface and assign a source. Add surfaces to divide one output canvas into independently assigned regions.
+3. Drag numbered corner handles or enter normalized X/Y coordinates for perspective correction. Use the Inspector to move, scale, rotate, reset or lock a surface.
+4. Select a physical display in **Settings → Outputs**, then open assigned projectors. An unassigned output remains a logical canvas visible in the control preview.
+5. Use **Calibrate** for white fill, RGB bars, checkerboard, grid, outlines and black-level patterns. Output starts black; use **Restore** when it is safe to show content.
+6. Capture scenes from **Scenes & Cues**. Scene recall restores source assignments and visibility, not physical mapping geometry.
+
+## Masks
+
+Surface input masks use source coordinates before keystone warping. Surface output masks and global exclusions use projector coordinates after warping. Polygon points are editable in the Inspector and on-canvas; masks support include, subtract and intersect operations, inversion, feathering, expansion and contraction. Image alpha/luminance masks can be attached to a surface. The area outside mapped surfaces remains black.
+
+## Outputs
+
+Each virtual output has an editable name and resolution, an optional physical display assignment, a canvas background (black by default), brightness, opacity and per-output contrast, saturation, gamma and temperature controls. Canvas background is applied only inside a mapped surface; pixels outside all surfaces stay black. Displays are identified by macOS display UUID, with resolution and refresh rate shown in Settings.
+
+## Calibration
+
+The calibration menu provides white fill, RGB bars, checkerboard, numbered grid, surface outlines, black-level steps and projector identification colours. During calibration, fullscreen outputs show surface names/IDs, corner markers, global exclusion outlines and the projector/output identifier. Outline brightness and thickness are adjustable in Rendering settings; use **Flash surface to identify** in the surface inspector to blink one surface without changing its mapping.
+
+## Optional NDI
+
+Install the official NDI SDK/runtime for Apple, accept its license, and ensure an Intel-compatible runtime can be loaded. ProMap checks common NDI runtime locations dynamically. In **Settings → NDI**, enable the subsystem, choose bandwidth/fallback/audio preferences, enter extra NDI host IPs if discovery requires them, or add a source by its advertised name/manual URL. The official finder accepts extra host IPs; macOS chooses the network route/interface for an address. The public receiver API used here does not expose interface binding or a generic latency-mode control, so ProMap does not pretend to set either. NDI source frames report dimensions, frame rate and alpha when the sender provides it. A stale source can hold the last frame, display black, or use a selected local fallback clip; a receiver stays configured so that it can resume after a network interruption.
+
+The NDI SDK/runtime is a separate vendor download. ProMap does not silently install it, bundle it, or bypass its licensing requirements.
+
+## Scenes and cues
+
+Scenes recall source assignment, visibility, surface opacity and the selected transition; physical mapping geometry is kept separate. Cues can be reordered and edited with an operator description/notes, a transition-duration override, timed advance, and an end-of-list action (hold, loop, or blackout). Cue timing is opt-in; cues remain manual until a delay is set. The cue editor can preview a scene on the selected virtual output without taking it to the projector.
+
+## Companion and FreeShow HTTP control
+
+Enable **Settings → External Control → HTTP control**, choose a port and bind address, then copy the API token. Bind to `127.0.0.1` for local-only access, select a specific active interface IP, or use `0.0.0.0` to listen on all interfaces.
+
+For FreeShow, copy the shared API URL from any element's context menu, set the HTTP Emitter to `POST`, and send the copied JSON body as `application/json`:
+
+```http
+POST /api/v1/
+Content-Type: application/json
+
+{"triggerToken":"<item-token>"}
 ```
 
-## Documentation
+The optional `fadeMs` value fades masks and overrides scene/cue transition duration. The same endpoint is used for every item; its item-specific trigger token selects the action, matching WebGlow's shared-trigger pattern. For Companion, use the copied direct GET URL: `GET /trigger/<item-token>`.
 
-- [Architecture and technical decisions](./docs/ARCHITECTURE.md)
-- [Development status and remaining work](./docs/DEVELOPMENT.md)
-- [Operator and calibration guide](./docs/USER_GUIDE.md)
-- [Church projector calibration checklist](./docs/CALIBRATION_GUIDE.md)
-- [Church starter show bundle](./Examples/Church%20Starter.promapshow/README.md)
+Other authenticated GET routes:
 
-JSON show files store absolute media paths. **Project → Export Portable Show Bundle** copies available media into a `.promapshow` folder and stores relative paths; loading the bundle resolves those files in place. Missing files remain linked to their original paths, and capture devices remain live references. When loading any show with missing files, ProMap can search a selected folder and relink unique filename matches. Independent physical and virtual output canvases with per-edge blend falloff and output-space exclusion masks are implemented. NDI video/audio input and video output are available when the NDI runtime is installed; NDI output sends video only at up to 30 FPS and needs receiver validation. Syphon input and output use the bundled universal framework. Dedicated Stream Deck feedback, NDI interoperability, target-projector validation and Intel performance profiling remain. Mesh warping supports configurable 2×2 through 6×6 cell grids.
+```text
+GET /api/status?token=<api-token>
+GET /api/blackout?state=on&token=<api-token>
+GET /api/clear?token=<api-token>
+GET /api/freeze?state=toggle&token=<api-token>
+GET /api/next-cue?token=<api-token>
+GET /api/previous-cue?token=<api-token>
+GET /api/surface/<surface-id>/visible?state=off&token=<api-token>
+GET /api/surface/<surface-id>/source/<media-id>?token=<api-token>
+GET /api/mask/<mask-id>/toggle?token=<api-token>
+GET /api/mask/<mask-id>/fade?state=on&duration=0.8&token=<api-token>
+GET /api/scene/<scene-id>/take?token=<api-token>
+```
+
+Sources, scenes, cues, surfaces and masks have stable item-specific trigger tokens. Right-click an element to copy its token, the shared FreeShow URL and JSON body, or a direct Companion URL. Trigger tokens are bearer credentials, so share them only with intended controllers.
+
+## Display safety and diagnostics
+
+Output windows are borderless and assigned only to the selected display. If that display disconnects, ProMap closes that window, retains the assignment and never routes output to a different display automatically. Reopening on reconnection is configurable. Freeze stops advancing the current renderer frame; blackout and clear are independently available through the UI and HTTP API.
+
+Diagnostics reports output FPS, CPU-side submission time, command-buffer GPU timing when available, process CPU/memory, late submissions, frames skipped under GPU backpressure, active decoders, NDI format and a source-frame memory estimate. GPU utilization and VRAM are explicitly reported as unavailable when macOS does not expose those counters to this renderer.
+
+## Scope of this rebuild
+
+This is a fresh, performance-oriented base rather than the previous large show-production application. It focuses on local image/video playback, a single NDI receiver, projective surface mapping, polygon and image alpha/luminance masks, physical/virtual output canvases, calibration patterns, cut/crossfade/fade-through-black/dip-to-colour/directional-wipe scene transitions, timed cue advancement and simple HTTP triggers. Output NDI publishing, advanced effect stacks, multi-input audio routing, mapping preset collections, multi-layer scene automation and deep GPU telemetry are not part of this initial rebuild.
