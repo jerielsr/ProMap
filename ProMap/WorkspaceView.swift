@@ -244,29 +244,47 @@ private struct SourceLibraryPanel: View {
                         }
                         .padding(.horizontal, 13).padding(.top, 16).padding(.bottom, 5)
                         ForEach(model.ndi.sources) { source in
-                            if !model.project.document.media.contains(where: { $0.kind == .ndi && $0.path == source.name }) {
-                                Button {
-                                    model.project.addNDISource(name: source.name, url: source.url)
-                                    if let id = model.project.selectedMediaID { model.project.selectMedia(id) }
-                                } label: {
-                                    HStack(spacing: 9) {
+                            HStack(spacing: 7) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
                                         Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(ProMapPalette.accent)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(source.name).lineLimit(1).font(.system(size: 11, weight: .medium))
-                                            Text(source.url.isEmpty ? "Available on network" : source.url)
-                                                .lineLimit(1).font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
-                                        }
-                                        Spacer()
-                                        Image(systemName: "plus.circle").foregroundStyle(ProMapPalette.secondary)
+                                        Text(source.name).lineLimit(1).font(.system(size: 10, weight: .medium))
                                     }
-                                    .padding(.horizontal, 12).padding(.vertical, 9)
+                                    Text(source.url.isEmpty ? "Available on network" : source.url)
+                                        .lineLimit(1).font(.system(size: 8)).foregroundStyle(ProMapPalette.secondary)
+                                }
+                                Spacer(minLength: 0)
+                                Button {
+                                    model.ndi.preview(source, highestBandwidth: model.project.document.settings.ndiBandwidth == "Highest quality")
+                                } label: {
+                                    Image(systemName: model.ndi.previewSource?.id == source.id ? "stop.circle.fill" : "eye")
+                                        .foregroundStyle(model.ndi.previewSource?.id == source.id ? ProMapPalette.amber : ProMapPalette.secondary)
+                                        .frame(width: 24, height: 26)
                                 }
                                 .buttonStyle(.plain)
+                                .help(model.ndi.previewSource?.id == source.id ? "Stop NDI preview" : "Preview this NDI source without mapping it")
+                                Button {
+                                    useNDI(source)
+                                } label: {
+                                    Image(systemName: "plus.circle")
+                                        .foregroundStyle(ProMapPalette.accent)
+                                        .frame(width: 24, height: 26)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Assign this NDI source to the selected surface")
                             }
+                            .padding(.horizontal, 8).padding(.vertical, 6)
+                            .background(model.ndi.previewSource?.id == source.id ? ProMapPalette.raised : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 7))
                         }
                     }
                 }
                 .padding(.horizontal, 9).padding(.bottom, 12)
+            }
+
+            if let previewSource = model.ndi.previewSource {
+                NDIPreviewCard(controller: model.ndi, source: previewSource)
+                    .padding(.horizontal, 11).padding(.vertical, 8)
             }
 
             Divider().overlay(ProMapPalette.border)
@@ -289,13 +307,22 @@ private struct SourceLibraryPanel: View {
             TextField("NDI source name", text: $sourceName)
             TextField("Manual URL (optional)", text: $sourceURL)
             Button("Add") {
-                model.project.addNDISource(name: sourceName, url: sourceURL)
-                if let id = model.project.selectedMediaID { model.project.selectMedia(id) }
+                if let id = model.project.addNDISource(name: sourceName, url: sourceURL) {
+                    model.ndi.stopPreview()
+                    model.project.selectMedia(id)
+                }
                 sourceName = ""; sourceURL = ""
             }
             Button("Cancel", role: .cancel) { sourceName = ""; sourceURL = "" }
         } message: {
             Text("Choose a discovered source above, or enter its advertised name or connection URL.")
+        }
+    }
+
+    private func useNDI(_ source: NDISourceChoice) {
+        if let id = model.project.addNDISource(name: source.name, url: source.url) {
+            model.ndi.stopPreview()
+            model.project.selectMedia(id)
         }
     }
 
@@ -308,6 +335,57 @@ private struct SourceLibraryPanel: View {
             Button("Import media", action: model.importMedia).buttonStyle(ToolbarButtonStyle(tint: ProMapPalette.accent))
         }
         .frame(maxWidth: .infinity).padding(.vertical, 36).padding(.horizontal, 15)
+    }
+}
+
+private struct NDIPreviewCard: View {
+    @ObservedObject var controller: NDIController
+    let source: NDISourceChoice
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text("NDI PREVIEW").font(.system(size: 8, weight: .bold)).tracking(0.8)
+                    .foregroundStyle(ProMapPalette.secondary)
+                Spacer(minLength: 0)
+                Text(source.name).font(.system(size: 9, weight: .medium)).lineLimit(1)
+                Button { controller.stopPreview() } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(ProMapPalette.secondary)
+                }
+                .buttonStyle(.plain).help("Close NDI preview")
+            }
+            ZStack {
+                Color.black
+                if let image = controller.previewImage {
+                    Image(decorative: image, scale: 1)
+                        .resizable()
+                        .interpolation(.medium)
+                        .scaledToFit()
+                        .padding(2)
+                } else {
+                    VStack(spacing: 5) {
+                        Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 18, weight: .light))
+                        Text(controller.previewStatus).font(.system(size: 8, weight: .medium)).lineLimit(2)
+                            .multilineTextAlignment(.center)
+                    }
+                    .foregroundStyle(ProMapPalette.secondary)
+                    .padding(8)
+                }
+            }
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+            HStack {
+                Text(controller.previewStatus).lineLimit(1)
+                Spacer(minLength: 0)
+                if controller.previewHasVideoFrame {
+                    Text(controller.previewResolution).font(.system(size: 8, design: .monospaced))
+                }
+            }
+            .font(.system(size: 8)).foregroundStyle(ProMapPalette.secondary)
+        }
+        .padding(8)
+        .background(ProMapPalette.background, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ProMapPalette.border, lineWidth: 1))
     }
 }
 
@@ -346,8 +424,11 @@ private struct MediaSourceRow: View {
                                 .font(.system(size: 8, weight: .medium))
                                 .foregroundStyle(model.ndi.isConnected ? ProMapPalette.accent : ProMapPalette.amber)
                         }
-                        if asset.kind == .video, let status = deck.decoderStatus[asset.id] {
-                            Text("· \(status.uppercased())").font(.system(size: 8, weight: .medium))
+                        if asset.kind != .ndi, let status = deck.decoderStatus[asset.id] {
+                            Text("· \(status.uppercased())")
+                                .font(.system(size: 8, weight: .medium))
+                                .foregroundStyle(status.localizedCaseInsensitiveContains("missing") || status.localizedCaseInsensitiveContains("unsupported")
+                                                 ? ProMapPalette.red : ProMapPalette.secondary)
                         }
                     }
                     .foregroundStyle(ProMapPalette.secondary)
@@ -369,12 +450,6 @@ private struct MediaSourceRow: View {
                     if let index = model.project.document.media.firstIndex(where: { $0.id == asset.id }) {
                         model.project.document.media[index].loops.toggle()
                         model.mediaDeck.synchronize(assets: model.project.document.media)
-                    }
-                }
-                Button(asset.audioEnabled ? "Mute source audio" : "Enable source audio") {
-                    if let index = model.project.document.media.firstIndex(where: { $0.id == asset.id }) {
-                        model.project.document.media[index].audioEnabled.toggle()
-                        model.mediaDeck.updateAudio(assetID: asset.id, enabled: model.project.document.media[index].audioEnabled)
                     }
                 }
             }
@@ -425,6 +500,10 @@ private struct MappingWorkspacePanel: View {
                     ForEach(model.project.document.outputs) { output in Text(output.name).tag(output.id) }
                 }
                 .labelsHidden().frame(width: 150).controlSize(.small)
+                Button { model.project.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                    .buttonStyle(.plain).help("Undo last project change").disabled(!model.project.canUndo)
+                Button { model.project.redo() } label: { Image(systemName: "arrow.uturn.forward") }
+                    .buttonStyle(.plain).help("Redo project change").disabled(!model.project.canRedo)
                 Menu {
                     ForEach(CalibrationPattern.allCases) { pattern in
                         Button {
@@ -449,9 +528,9 @@ private struct MappingWorkspacePanel: View {
             MappingPreview(model: model, selectedMaskID: $selectedMaskID)
                 .padding(18)
             HStack(spacing: 14) {
-                Label("Drag corners for four-point keystone", systemImage: "arrow.up.left.and.arrow.down.right")
+                Label("Drag a surface or mask body to move it", systemImage: "hand.draw")
                 Text("·")
-                Text("Coordinates are normalized to the output")
+                Text("Hover an edge midpoint + to insert · right-click a point to remove")
                 Spacer()
                 if model.project.document.settings.mappingLocked {
                     Label("MAPPING LOCKED", systemImage: "lock.fill").foregroundStyle(ProMapPalette.amber)
@@ -476,7 +555,8 @@ private struct MappingPreview: View {
                 RoundedRectangle(cornerRadius: 10).fill(Color.black)
                 MetalOutputView(project: model.project, deck: model.mediaDeck, ndi: model.ndi,
                                 outputID: model.project.selectedOutputID,
-                                frameRate: model.project.document.settings.outputFrameRate, isPreview: true)
+                                frameRate: model.project.document.settings.previewFrameRate,
+                                renderScale: model.project.document.settings.previewRenderScale, isPreview: true)
                     .frame(width: size.width, height: size.height)
                     .clipped()
                 MappingOverlay(model: model, selectedMaskID: $selectedMaskID)
@@ -524,14 +604,16 @@ private struct MappingOverlay: View {
                                media: model.project.document.media,
                                globalExclusions: model.project.document.globalExclusions,
                                calibrationPattern: model.project.calibrationPattern,
-                               selectedSurfaceID: model.project.selectedSurfaceID)
+                               selectedSurfaceID: model.project.selectedSurfaceID,
+                               selectedMaskID: selectedMaskID)
                 if let surface = model.project.selectedSurface {
                     if !model.project.document.settings.operatorMode {
-                        SurfaceCornerHandles(model: model, surface: surface, canvasSize: size)
+                        SurfaceQuadDragHandle(model: model, surface: surface, canvasSize: size)
                         SurfaceMaskHandles(model: model, surface: surface, canvasSize: size,
                                            selectedMaskID: $selectedMaskID)
                         GlobalExclusionHandles(model: model, masks: model.project.document.globalExclusions,
                                                canvasSize: size, selectedMaskID: $selectedMaskID)
+                        SurfaceCornerHandles(model: model, surface: surface, canvasSize: size)
                     }
                 }
             }
@@ -548,6 +630,7 @@ private struct MappingArtwork: View {
     let globalExclusions: [MappingMask]
     let calibrationPattern: CalibrationPattern
     let selectedSurfaceID: UUID?
+    let selectedMaskID: UUID?
 
     var body: some View {
         Canvas { context, canvasSize in
@@ -561,8 +644,23 @@ private struct MappingArtwork: View {
                 let label = sourceName.map { "\(surface.name) · \($0)" } ?? surface.name
                 context.draw(Text(label).font(.system(size: 9, weight: .semibold)).foregroundColor(color),
                              at: MappingGeometry.centroid(surface.corners, size: canvasSize))
+                for mask in surface.masks where mask.isEnabled || mask.id == selectedMaskID {
+                    let maskPoints = mask.points.map { point -> CGPoint in
+                        let projected = mask.role == .input
+                            ? MappingGeometry.mapSourcePoint(point, corners: surface.corners)
+                            : CGPoint(x: point.x, y: point.y)
+                        return CGPoint(x: projected.x * canvasSize.width, y: projected.y * canvasSize.height)
+                    }
+                    guard let maskPath = MappingGeometry.polygonPath(maskPoints) else { continue }
+                    let maskColor = mask.role == .input ? ProMapPalette.accent : Color.purple
+                    let selected = mask.id == selectedMaskID
+                    context.fill(maskPath, with: .color(maskColor.opacity(selected ? 0.12 : 0.06)))
+                    context.stroke(maskPath,
+                                   with: .color(selected ? .white : maskColor.opacity(mask.isEnabled ? 0.95 : 0.4)),
+                                   lineWidth: selected ? 2 : 1.25)
+                }
             }
-            for mask in globalExclusions where mask.isEnabled {
+            for mask in globalExclusions where mask.isEnabled || mask.id == selectedMaskID {
                 let points = mask.points.map { CGPoint(x: $0.x * canvasSize.width, y: $0.y * canvasSize.height) }
                 guard let path = MappingGeometry.polygonPath(points) else { continue }
                 context.fill(path, with: .color(ProMapPalette.red.opacity(0.14)))
@@ -596,6 +694,217 @@ private struct MappingArtwork: View {
     }
 }
 
+private struct MappingPolygonShape: Shape {
+    let points: [CGPoint]
+
+    func path(in rect: CGRect) -> Path {
+        MappingGeometry.polygonPath(points) ?? Path()
+    }
+}
+
+private struct MaskEdgeHitShape: Shape {
+    let start: CGPoint
+    let end: CGPoint
+
+    func path(in rect: CGRect) -> Path {
+        var edge = Path()
+        edge.move(to: start)
+        edge.addLine(to: end)
+        return edge.strokedPath(StrokeStyle(lineWidth: 28, lineCap: .round))
+    }
+}
+
+private struct SurfaceQuadDragHandle: View {
+    @ObservedObject var model: ProMapAppModel
+    let surface: ProjectionSurface
+    let canvasSize: CGSize
+    @State private var lastTranslation = CGSize.zero
+
+    private var displayedCorners: [CGPoint] {
+        surface.corners.map { CGPoint(x: CGFloat($0.x) * canvasSize.width, y: CGFloat($0.y) * canvasSize.height) }
+    }
+
+    var body: some View {
+        let shape = MappingPolygonShape(points: displayedCorners)
+        shape.fill(Color.clear)
+            .contentShape(shape)
+            .frame(width: canvasSize.width, height: canvasSize.height)
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("mappingCanvas"))
+                .onChanged { value in
+                    let deltaX = value.translation.width - lastTranslation.width
+                    let deltaY = value.translation.height - lastTranslation.height
+                    lastTranslation = value.translation
+                    model.project.selectedSurfaceID = surface.id
+                    model.project.moveSurface(surface.id,
+                        dx: Double(deltaX / max(canvasSize.width, 1)),
+                        dy: Double(deltaY / max(canvasSize.height, 1)))
+                }
+                .onEnded { _ in lastTranslation = .zero })
+            .onTapGesture { model.project.selectedSurfaceID = surface.id }
+            .allowsHitTesting(!surface.isLocked)
+    }
+}
+
+private struct MaskBodyDragHandle: View {
+    @ObservedObject var model: ProMapAppModel
+    let mask: MappingMask
+    let surface: ProjectionSurface?
+    let canvasSize: CGSize
+    @Binding var selectedMaskID: UUID?
+    @State private var lastTranslation = CGSize.zero
+
+    private var displayedPoints: [CGPoint] {
+        mask.points.map { point in
+            let outputPoint: MappingPoint
+            if mask.role == .input, let surface {
+                outputPoint = MappingHomography.sourceToOutput(point, corners: surface.corners)
+            } else {
+                outputPoint = point
+            }
+            return CGPoint(x: CGFloat(outputPoint.x) * canvasSize.width,
+                           y: CGFloat(outputPoint.y) * canvasSize.height)
+        }
+    }
+
+    var body: some View {
+        let shape = MappingPolygonShape(points: displayedPoints)
+        shape.fill(Color.clear)
+            .contentShape(shape)
+            .frame(width: canvasSize.width, height: canvasSize.height)
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("mappingCanvas"))
+                .onChanged { value in
+                    let previousTranslation = lastTranslation
+                    let delta: MappingPoint
+                    if mask.role == .input, let surface {
+                        let previousCursor = MappingPoint(
+                            Double((value.startLocation.x + previousTranslation.width) / max(canvasSize.width, 1)),
+                            Double((value.startLocation.y + previousTranslation.height) / max(canvasSize.height, 1)))
+                        let currentCursor = MappingPoint(
+                            Double(value.location.x / max(canvasSize.width, 1)),
+                            Double(value.location.y / max(canvasSize.height, 1)))
+                        let previousSource = MappingHomography.outputToSource(previousCursor, corners: surface.corners)
+                        let currentSource = MappingHomography.outputToSource(currentCursor, corners: surface.corners)
+                        delta = MappingPoint(currentSource.x - previousSource.x, currentSource.y - previousSource.y)
+                    } else {
+                        delta = MappingPoint(
+                            Double((value.translation.width - previousTranslation.width) / max(canvasSize.width, 1)),
+                            Double((value.translation.height - previousTranslation.height) / max(canvasSize.height, 1)))
+                    }
+                    lastTranslation = value.translation
+                    selectedMaskID = mask.id
+                    if let surface {
+                        model.project.moveMask(surfaceID: surface.id, maskID: mask.id, dx: delta.x, dy: delta.y)
+                    } else {
+                        model.project.moveGlobalExclusion(mask.id, dx: delta.x, dy: delta.y)
+                    }
+                }
+                .onEnded { _ in lastTranslation = .zero })
+            .onTapGesture { selectedMaskID = mask.id }
+    }
+}
+
+private struct MaskEdgeInsertionHandles: View {
+    @ObservedObject var model: ProMapAppModel
+    let mask: MappingMask
+    let surface: ProjectionSurface?
+    let canvasSize: CGSize
+    @Binding var selectedMaskID: UUID?
+
+    private var displayedPoints: [CGPoint] {
+        mask.points.map { point in
+            let outputPoint: MappingPoint
+            if mask.role == .input, let surface {
+                outputPoint = MappingHomography.sourceToOutput(point, corners: surface.corners)
+            } else {
+                outputPoint = point
+            }
+            return CGPoint(x: outputPoint.x * canvasSize.width, y: outputPoint.y * canvasSize.height)
+        }
+    }
+
+    private var edgeColor: Color {
+        guard surface != nil else { return ProMapPalette.red }
+        return mask.role == .input ? ProMapPalette.accent : .purple
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(mask.points.indices, id: \.self) { edgeIndex in
+                let nextIndex = (edgeIndex + 1) % mask.points.count
+                let start = displayedPoints[edgeIndex]
+                let end = displayedPoints[nextIndex]
+                let midpoint = CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
+                MaskEdgeInsertionControl(start: start, end: end, midpoint: midpoint,
+                                         color: edgeColor, canAdd: mask.points.count < 16) {
+                    let outputPoint = MappingPoint(Double(midpoint.x / max(canvasSize.width, 1)),
+                                                   Double(midpoint.y / max(canvasSize.height, 1)))
+                    let point = mask.role == .input && surface != nil
+                        ? MappingHomography.outputToSource(outputPoint, corners: surface?.corners ?? [])
+                        : outputPoint
+                    let insertionIndex = (edgeIndex + 1) % mask.points.count
+                    selectedMaskID = mask.id
+                    if let surface {
+                        model.project.insertMaskPoint(surfaceID: surface.id, maskID: mask.id,
+                                                      before: insertionIndex, point: point)
+                    } else {
+                        model.project.insertGlobalExclusionPoint(maskID: mask.id,
+                                                                 before: insertionIndex, point: point)
+                    }
+                }
+            }
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+        .allowsHitTesting(mask.points.count >= 3)
+    }
+}
+
+private struct MaskEdgeInsertionControl: View {
+    let start: CGPoint
+    let end: CGPoint
+    let midpoint: CGPoint
+    let color: Color
+    let canAdd: Bool
+    let onInsert: () -> Void
+    @State private var isHovered = false
+
+    private var hitBounds: CGRect {
+        let minimumX = min(start.x, end.x) - 15
+        let minimumY = min(start.y, end.y) - 15
+        let maximumX = max(start.x, end.x) + 15
+        let maximumY = max(start.y, end.y) + 15
+        return CGRect(x: minimumX, y: minimumY,
+                      width: max(maximumX - minimumX, 1), height: max(maximumY - minimumY, 1))
+    }
+
+    var body: some View {
+        let bounds = hitBounds
+        let localStart = CGPoint(x: start.x - bounds.minX, y: start.y - bounds.minY)
+        let localEnd = CGPoint(x: end.x - bounds.minX, y: end.y - bounds.minY)
+        let edgeShape = MaskEdgeHitShape(start: localStart, end: localEnd)
+        ZStack(alignment: .topLeading) {
+            edgeShape.fill(Color.clear)
+                .contentShape(edgeShape)
+                .onHover { isHovered = $0 }
+            if isHovered {
+                Button(action: onInsert) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(color)
+                        .frame(width: 24, height: 24)
+                        .background(Color.black.opacity(0.95), in: Circle())
+                        .overlay(Circle().stroke(color, lineWidth: 1.5))
+                }
+                .buttonStyle(.plain)
+                .help("Add a point at the midpoint of this edge")
+                .disabled(!canAdd)
+                .position(x: midpoint.x - bounds.minX, y: midpoint.y - bounds.minY)
+            }
+        }
+        .frame(width: bounds.width, height: bounds.height)
+        .position(x: bounds.midX, y: bounds.midY)
+    }
+}
+
 private struct SurfaceCornerHandles: View {
     @ObservedObject var model: ProMapAppModel
     let surface: ProjectionSurface
@@ -626,13 +935,21 @@ private struct SurfaceMaskHandles: View {
     @Binding var selectedMaskID: UUID?
 
     var body: some View {
-        ForEach(surface.masks.filter(\.isEnabled)) { mask in
-            ForEach(Array(mask.points.enumerated()), id: \.offset) { item in
-                SurfaceMaskPointHandle(model: model, surface: surface, mask: mask,
-                                       index: item.offset, point: item.element,
-                                       canvasSize: canvasSize, selectedMaskID: $selectedMaskID)
+        ZStack(alignment: .topLeading) {
+            ForEach(surface.masks.filter { $0.isEnabled || $0.id == selectedMaskID }) { mask in
+                MaskBodyDragHandle(model: model, mask: mask, surface: surface,
+                                   canvasSize: canvasSize, selectedMaskID: $selectedMaskID)
+                MaskEdgeInsertionHandles(model: model, mask: mask, surface: surface,
+                                         canvasSize: canvasSize, selectedMaskID: $selectedMaskID)
+                ForEach(Array(mask.points.enumerated()), id: \.offset) { item in
+                    SurfaceMaskPointHandle(model: model, surface: surface, mask: mask,
+                                           index: item.offset, point: item.element,
+                                           canvasSize: canvasSize, selectedMaskID: $selectedMaskID)
+                }
             }
         }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+        .allowsHitTesting(!surface.isLocked)
     }
 }
 
@@ -648,29 +965,42 @@ private struct SurfaceMaskPointHandle: View {
     private var displayPoint: CGPoint {
         mask.role == .input
             ? MappingGeometry.mapSourcePoint(point, corners: surface.corners)
-            : CGPoint(x: CGFloat(point.x), y: CGFloat(point.y))
+            : CGPoint(x: point.x, y: point.y)
     }
 
     var body: some View {
-        Circle().fill(mask.role == .input ? ProMapPalette.accent : Color.purple)
-            .overlay(Circle().stroke(Color.black.opacity(0.8), lineWidth: 1))
-            .frame(width: selectedMaskID == mask.id ? 9 : 6, height: selectedMaskID == mask.id ? 9 : 6)
-            .position(x: displayPoint.x * canvasSize.width, y: displayPoint.y * canvasSize.height)
-            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
-                .onChanged { value in
-                    selectedMaskID = mask.id
-                    let outputPoint = MappingPoint(Double(value.location.x / max(canvasSize.width, 1)),
-                                                   Double(value.location.y / max(canvasSize.height, 1)))
-                    let target = mask.role == .input
-                        ? MappingGeometry.inverseMapOutputPoint(outputPoint, corners: surface.corners)
-                        : outputPoint
-                    model.project.updateMask(surfaceID: surface.id, maskID: mask.id) { targetMask in
-                        guard targetMask.points.indices.contains(index) else { return }
-                        targetMask.points[index] = target.clamped()
-                    }
-                })
-            .onTapGesture { selectedMaskID = mask.id }
-            .allowsHitTesting(!surface.isLocked)
+        ZStack {
+            Circle().fill(Color.white).frame(width: 22, height: 22)
+            Circle().fill(Color.black.opacity(0.9)).frame(width: 18, height: 18)
+            Circle().stroke(mask.role == .input ? ProMapPalette.accent : Color.purple, lineWidth: 3)
+                .frame(width: selectedMaskID == mask.id ? 17 : 15, height: selectedMaskID == mask.id ? 17 : 15)
+            Circle().fill(mask.role == .input ? ProMapPalette.accent : Color.purple)
+                .frame(width: 7, height: 7)
+        }
+        .frame(width: 26, height: 26)
+        .shadow(color: .black.opacity(0.8), radius: 3, y: 1)
+        .position(x: displayPoint.x * canvasSize.width, y: displayPoint.y * canvasSize.height)
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
+            .onChanged { value in
+                selectedMaskID = mask.id
+                let outputPoint = MappingPoint(Double(value.location.x / max(canvasSize.width, 1)),
+                                               Double(value.location.y / max(canvasSize.height, 1)))
+                let target = mask.role == .input
+                    ? MappingGeometry.inverseMapOutputPoint(outputPoint, corners: surface.corners)
+                    : outputPoint
+                model.project.updateMask(surfaceID: surface.id, maskID: mask.id) { targetMask in
+                    guard targetMask.points.indices.contains(index) else { return }
+                    targetMask.points[index] = target.clamped()
+                }
+            })
+        .onTapGesture { selectedMaskID = mask.id }
+        .contextMenu {
+            Button("Remove point", role: .destructive) {
+                model.project.removeMaskPoint(surfaceID: surface.id, maskID: mask.id, index: index)
+            }
+            .disabled(mask.points.count <= 3)
+        }
+        .allowsHitTesting(!surface.isLocked)
     }
 }
 
@@ -681,13 +1011,20 @@ private struct GlobalExclusionHandles: View {
     @Binding var selectedMaskID: UUID?
 
     var body: some View {
-        ForEach(masks.filter(\.isEnabled)) { mask in
-            ForEach(Array(mask.points.enumerated()), id: \.offset) { item in
-                GlobalExclusionPointHandle(model: model, mask: mask, index: item.offset,
-                                           point: item.element, canvasSize: canvasSize,
-                                           selectedMaskID: $selectedMaskID)
+        ZStack(alignment: .topLeading) {
+            ForEach(masks.filter { $0.isEnabled || $0.id == selectedMaskID }) { mask in
+                MaskBodyDragHandle(model: model, mask: mask, surface: nil,
+                                   canvasSize: canvasSize, selectedMaskID: $selectedMaskID)
+                MaskEdgeInsertionHandles(model: model, mask: mask, surface: nil,
+                                         canvasSize: canvasSize, selectedMaskID: $selectedMaskID)
+                ForEach(Array(mask.points.enumerated()), id: \.offset) { item in
+                    GlobalExclusionPointHandle(model: model, mask: mask, index: item.offset,
+                                               point: item.element, canvasSize: canvasSize,
+                                               selectedMaskID: $selectedMaskID)
+                }
             }
         }
+        .frame(width: canvasSize.width, height: canvasSize.height)
     }
 }
 
@@ -700,21 +1037,33 @@ private struct GlobalExclusionPointHandle: View {
     @Binding var selectedMaskID: UUID?
 
     var body: some View {
-        Circle().fill(ProMapPalette.red)
-            .overlay(Circle().stroke(Color.black.opacity(0.8), lineWidth: 1))
-            .frame(width: selectedMaskID == mask.id ? 9 : 6, height: selectedMaskID == mask.id ? 9 : 6)
-            .position(x: CGFloat(point.x) * canvasSize.width, y: CGFloat(point.y) * canvasSize.height)
-            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
-                .onChanged { value in
-                    selectedMaskID = mask.id
-                    let next = MappingPoint(Double(value.location.x / max(canvasSize.width, 1)),
-                                            Double(value.location.y / max(canvasSize.height, 1)))
-                    model.project.updateGlobalExclusion(mask.id) { target in
-                        guard target.points.indices.contains(index) else { return }
-                        target.points[index] = next.clamped()
-                    }
-                })
-            .onTapGesture { selectedMaskID = mask.id }
+        ZStack {
+            Circle().fill(Color.white).frame(width: 22, height: 22)
+            Circle().fill(Color.black.opacity(0.9)).frame(width: 18, height: 18)
+            Circle().stroke(ProMapPalette.red, lineWidth: 3)
+                .frame(width: selectedMaskID == mask.id ? 17 : 15, height: selectedMaskID == mask.id ? 17 : 15)
+            Circle().fill(ProMapPalette.red).frame(width: 7, height: 7)
+        }
+        .frame(width: 26, height: 26)
+        .shadow(color: .black.opacity(0.8), radius: 3, y: 1)
+        .position(x: CGFloat(point.x) * canvasSize.width, y: CGFloat(point.y) * canvasSize.height)
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
+            .onChanged { value in
+                selectedMaskID = mask.id
+                let next = MappingPoint(Double(value.location.x / max(canvasSize.width, 1)),
+                                        Double(value.location.y / max(canvasSize.height, 1)))
+                model.project.updateGlobalExclusion(mask.id) { target in
+                    guard target.points.indices.contains(index) else { return }
+                    target.points[index] = next.clamped()
+                }
+            })
+        .onTapGesture { selectedMaskID = mask.id }
+        .contextMenu {
+            Button("Remove point", role: .destructive) {
+                model.project.removeGlobalExclusionPoint(maskID: mask.id, index: index)
+            }
+            .disabled(mask.points.count <= 3)
+        }
     }
 }
 
@@ -752,35 +1101,12 @@ private enum MappingGeometry {
     }
 
     static func mapSourcePoint(_ point: MappingPoint, corners: [MappingPoint]) -> CGPoint {
-        guard corners.count == 4 else { return CGPoint(x: point.x, y: point.y) }
-        let topX = corners[0].x + (corners[1].x - corners[0].x) * point.x
-        let topY = corners[0].y + (corners[1].y - corners[0].y) * point.x
-        let bottomX = corners[3].x + (corners[2].x - corners[3].x) * point.x
-        let bottomY = corners[3].y + (corners[2].y - corners[3].y) * point.x
-        return CGPoint(x: CGFloat(topX + (bottomX - topX) * point.y),
-                       y: CGFloat(topY + (bottomY - topY) * point.y))
+        let outputPoint = MappingHomography.sourceToOutput(point, corners: corners)
+        return CGPoint(x: CGFloat(outputPoint.x), y: CGFloat(outputPoint.y))
     }
 
     static func inverseMapOutputPoint(_ output: MappingPoint, corners: [MappingPoint]) -> MappingPoint {
-        guard corners.count == 4 else { return output }
-        var uv = MappingPoint(0.5, 0.5)
-        for _ in 0..<8 {
-            let predicted = mapSourcePoint(uv, corners: corners)
-            let errorX = predicted.x - output.x
-            let errorY = predicted.y - output.y
-            let epsilon = 0.001
-            let dx = mapSourcePoint(MappingPoint(uv.x + epsilon, uv.y), corners: corners)
-            let dy = mapSourcePoint(MappingPoint(uv.x, uv.y + epsilon), corners: corners)
-            let a = (dx.x - predicted.x) / epsilon
-            let b = (dy.x - predicted.x) / epsilon
-            let c = (dx.y - predicted.y) / epsilon
-            let d = (dy.y - predicted.y) / epsilon
-            let determinant = a * d - b * c
-            if abs(determinant) < 0.000001 { break }
-            uv.x -= (d * errorX - b * errorY) / determinant
-            uv.y -= (a * errorY - c * errorX) / determinant
-        }
-        return uv.clamped()
+        MappingHomography.outputToSource(output, corners: corners)
     }
 }
 
@@ -965,7 +1291,9 @@ private struct SurfaceInspectorPanel: View {
             HStack {
                 sectionTitle(role == .input ? "INPUT MASKS" : "OUTPUT MASKS", trailing: "\(surface.masks.filter { $0.role == role }.count)")
                 Spacer()
-                Button { model.project.addMask(to: surface.id, role: role) } label: {
+                Button {
+                    selectedMaskID = model.project.addMask(to: surface.id, role: role)
+                } label: {
                     Image(systemName: "plus.circle.fill").foregroundStyle(role == .input ? ProMapPalette.accent : Color.purple)
                 }
                 .buttonStyle(.plain).help("Add polygon \(role.title.lowercased())")
@@ -983,7 +1311,12 @@ private struct SurfaceInspectorPanel: View {
                     strength: maskBinding(surfaceID: surface.id, maskID: mask.id, \.strength),
                     pointBinding: { index, axis in maskPointBinding(surfaceID: surface.id, maskID: mask.id, index: index, axis: axis) },
                     onSelect: { selectedMaskID = mask.id },
-                    onDelete: { model.project.removeMask(surfaceID: surface.id, maskID: mask.id) },
+                    onRemovePoint: { index in model.project.removeMaskPoint(surfaceID: surface.id, maskID: mask.id, index: index) },
+                    onReset: { model.project.resetMask(surfaceID: surface.id, maskID: mask.id) },
+                    onDelete: {
+                        if selectedMaskID == mask.id { selectedMaskID = nil }
+                        model.project.removeMask(surfaceID: surface.id, maskID: mask.id)
+                    },
                     triggerToken: mask.triggerToken,
                     http: model.http
                 )
@@ -1001,7 +1334,7 @@ private struct SurfaceInspectorPanel: View {
             HStack {
                 sectionTitle("GLOBAL EXCLUSIONS", trailing: "\(model.project.document.globalExclusions.count)")
                 Spacer()
-                Button { model.project.addGlobalExclusion() } label: { Image(systemName: "plus.circle.fill").foregroundStyle(ProMapPalette.red) }
+                Button { selectedMaskID = model.project.addGlobalExclusion() } label: { Image(systemName: "plus.circle.fill").foregroundStyle(ProMapPalette.red) }
                     .buttonStyle(.plain).help("Add output-space exclusion")
             }
             ForEach(model.project.document.globalExclusions) { mask in
@@ -1009,9 +1342,15 @@ private struct SurfaceInspectorPanel: View {
                     HStack {
                         Toggle("", isOn: globalMaskBinding(mask.id, \.isEnabled)).labelsHidden().toggleStyle(.switch).controlSize(.mini)
                         TextField("Exclusion name", text: globalMaskBinding(mask.id, \.name)).textFieldStyle(.plain).font(.system(size: 10, weight: .medium))
-                        Button { model.project.document.globalExclusions.removeAll { $0.id == mask.id } } label: {
+                        Button { model.project.resetGlobalExclusion(mask.id) } label: {
+                            Image(systemName: "arrow.counterclockwise").font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                        }.buttonStyle(.plain).help("Reset exclusion polygon")
+                        Button {
+                            if selectedMaskID == mask.id { selectedMaskID = nil }
+                            model.project.removeGlobalExclusion(mask.id)
+                        } label: {
                             Image(systemName: "trash").font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.plain).help("Delete exclusion")
                     }
                     HStack {
                         Text("Feather").font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
@@ -1032,8 +1371,13 @@ private struct SurfaceInspectorPanel: View {
                         Slider(value: globalMaskBinding(mask.id, \.expansion), in: -0.05...0.05)
                         Text(String(format: "%+.3f", mask.expansion)).font(.system(size: 8, design: .monospaced)).foregroundStyle(ProMapPalette.secondary)
                     }
+                    HStack {
+                        Text("\(mask.points.count) points · drag inside to move; hover an edge midpoint + to insert; right-click a point to remove")
+                            .font(.system(size: 8)).foregroundStyle(ProMapPalette.secondary)
+                    }
                 }
                 .contextMenu { TriggerReferenceActions(token: mask.triggerToken, http: model.http) }
+                .onTapGesture { selectedMaskID = mask.id }
                 .padding(8).background(ProMapPalette.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
             }
         }
@@ -1049,7 +1393,8 @@ private struct SurfaceInspectorPanel: View {
     }
 
     private func surfaceBinding<Value>(_ id: UUID, _ keyPath: WritableKeyPath<ProjectionSurface, Value>) -> Binding<Value> {
-        Binding(get: { model.project.document.surfaces.first(where: { $0.id == id })?[keyPath: keyPath] ?? model.project.document.surfaces[0][keyPath: keyPath] },
+        let fallback = ProjectionSurface(name: "Surface", outputID: ProjectionOutput.mainID)[keyPath: keyPath]
+        return Binding(get: { model.project.document.surfaces.first(where: { $0.id == id })?[keyPath: keyPath] ?? fallback },
                 set: { value in model.project.updateSurface(id) { $0[keyPath: keyPath] = value } })
     }
 
@@ -1066,8 +1411,9 @@ private struct SurfaceInspectorPanel: View {
     }
 
     private func maskBinding<Value>(surfaceID: UUID, maskID: UUID, _ keyPath: WritableKeyPath<MappingMask, Value>) -> Binding<Value> {
-        Binding(get: {
-            model.project.document.surfaces.first(where: { $0.id == surfaceID })?.masks.first(where: { $0.id == maskID })?[keyPath: keyPath] ?? model.project.document.surfaces[0].masks.first(where: { $0.id == maskID })![keyPath: keyPath]
+        let fallback = MappingMask.rectangle(name: "Mask", role: .input)[keyPath: keyPath]
+        return Binding(get: {
+            model.project.document.surfaces.first(where: { $0.id == surfaceID })?.masks.first(where: { $0.id == maskID })?[keyPath: keyPath] ?? fallback
         }, set: { value in model.project.updateMask(surfaceID: surfaceID, maskID: maskID) { $0[keyPath: keyPath] = value } })
     }
 
@@ -1084,7 +1430,8 @@ private struct SurfaceInspectorPanel: View {
     }
 
     private func globalMaskBinding<Value>(_ id: UUID, _ keyPath: WritableKeyPath<MappingMask, Value>) -> Binding<Value> {
-        Binding(get: { model.project.document.globalExclusions.first(where: { $0.id == id })?[keyPath: keyPath] ?? model.project.document.globalExclusions[0][keyPath: keyPath] },
+        let fallback = MappingMask.rectangle(name: "Exclusion", role: .output)[keyPath: keyPath]
+        return Binding(get: { model.project.document.globalExclusions.first(where: { $0.id == id })?[keyPath: keyPath] ?? fallback },
                 set: { value in model.project.updateGlobalExclusion(id) { $0[keyPath: keyPath] = value } })
     }
 
@@ -1105,9 +1452,12 @@ private struct MaskEditorCard: View {
     @Binding var strength: Double
     let pointBinding: (Int, Int) -> Binding<Double>
     let onSelect: () -> Void
+    let onRemovePoint: (Int) -> Void
+    let onReset: () -> Void
     let onDelete: () -> Void
     let triggerToken: String
     let http: ExternalControlServer
+    @State private var pointsExpanded = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -1115,14 +1465,20 @@ private struct MaskEditorCard: View {
                 Toggle("", isOn: $enabled).labelsHidden().toggleStyle(.switch).controlSize(.mini)
                 TextField("Mask name", text: $name).textFieldStyle(.plain).font(.system(size: 10, weight: .semibold))
                     .onTapGesture(perform: onSelect)
+                Button(action: onReset) {
+                    Image(systemName: "arrow.counterclockwise").font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                }
+                .buttonStyle(.plain).help("Reset mask to a rectangle")
+                Button(role: .destructive, action: onDelete) {
+                    Image(systemName: "trash").font(.system(size: 9)).foregroundStyle(ProMapPalette.red)
+                }
+                .buttonStyle(.plain).help("Delete mask")
                 Menu {
                     ForEach(MaskOperation.allCases) { operation in
                         Button(operation.title) { self.operation = operation }
                     }
                     Divider()
                     TriggerReferenceActions(token: triggerToken, http: http)
-                    Divider()
-                    Button("Delete mask", role: .destructive, action: onDelete)
                 } label: { Image(systemName: "ellipsis").foregroundStyle(ProMapPalette.secondary).frame(width: 23, height: 23) }
                     .menuStyle(.borderlessButton)
             }
@@ -1154,20 +1510,27 @@ private struct MaskEditorCard: View {
                 Slider(value: $strength, in: 0...1)
                 Text("\(Int(mask.strength * 100))%").font(.system(size: 8, design: .monospaced)).foregroundStyle(ProMapPalette.secondary)
             }
-            DisclosureGroup("Polygon points · \(mask.points.count)") {
+            DisclosureGroup(isExpanded: $pointsExpanded) {
                 VStack(spacing: 4) {
                     ForEach(mask.points.indices, id: \.self) { index in
                         HStack(spacing: 5) {
                             Text("\(index + 1)").font(.system(size: 8, weight: .bold)).foregroundStyle(ProMapPalette.secondary).frame(width: 18)
                             TextField("x", value: pointBinding(index, 0), format: .number.precision(.fractionLength(3)))
                             TextField("y", value: pointBinding(index, 1), format: .number.precision(.fractionLength(3)))
+                            Button { onRemovePoint(index) } label: { Image(systemName: "minus.circle") }
+                                .buttonStyle(.plain).help("Remove point P\(index + 1)")
+                                .disabled(mask.points.count <= 3)
                         }
                         .textFieldStyle(.roundedBorder).font(.system(size: 9, design: .monospaced))
                     }
                 }
                 .padding(.top, 6)
+            } label: {
+                Text("Polygon points · \(mask.points.count)")
             }
             .font(.system(size: 9, weight: .medium)).foregroundStyle(ProMapPalette.secondary)
+            Text("Drag a point to reshape; drag inside the mask to move it. Hover an edge midpoint + to insert; right-click a point to remove.")
+                .font(.system(size: 8)).foregroundStyle(ProMapPalette.secondary)
         }
         .padding(8)
         .background(selected ? ProMapPalette.accent.opacity(0.08) : ProMapPalette.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
@@ -1458,7 +1821,9 @@ private struct CueSettingsCard: View {
             }
             if model.project.previewSceneID == cue.sceneID {
                 MetalOutputView(project: model.project, deck: model.mediaDeck, ndi: model.ndi,
-                                outputID: model.project.selectedOutputID, frameRate: 15, isPreview: true)
+                                outputID: model.project.selectedOutputID,
+                                frameRate: model.project.document.settings.previewFrameRate,
+                                renderScale: model.project.document.settings.previewRenderScale, isPreview: true)
                     .aspectRatio(CGFloat(model.project.selectedOutput?.width ?? 1920) /
                                  CGFloat(max(model.project.selectedOutput?.height ?? 1080, 1)), contentMode: .fit)
                     .frame(maxWidth: .infinity).frame(height: 112)
@@ -1514,22 +1879,34 @@ private struct DiagnosticsWorkspacePanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("SYSTEM STATUS").font(.system(size: 9, weight: .bold)).tracking(1).foregroundStyle(ProMapPalette.secondary)
-                    Text("Diagnostics").font(.system(size: 18, weight: .semibold))
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("SYSTEM STATUS").font(.system(size: 9, weight: .bold)).tracking(1).foregroundStyle(ProMapPalette.secondary)
+                        Text("Diagnostics").font(.system(size: 18, weight: .semibold))
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Text(updatedAtLabel).font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                        Button { copyDiagnosticReport() } label: {
+                            Label("Copy report", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(InspectorActionStyle())
+                    }
                 }
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                    MetricTile(title: "OUTPUT FPS", value: metrics.measuredFPS > 0 ? String(format: "%.1f", metrics.measuredFPS) : "—",
-                               detail: "Target \(model.project.document.settings.outputFrameRate) fps", symbol: "speedometer")
-                    MetricTile(title: "CPU SUBMISSION", value: metrics.averageSubmissionMilliseconds > 0 ? String(format: "%.2f ms", metrics.averageSubmissionMilliseconds) : "—",
-                               detail: "Render command preparation", symbol: "clock")
-                    MetricTile(title: "GPU TIME", value: metrics.averageGPUTimingMilliseconds.map { String(format: "%.2f ms", $0) } ?? "—",
-                               detail: "Metal command buffer timing", symbol: "gauge.with.dots.needle.67percent")
-                    MetricTile(title: "PROCESS CPU", value: metrics.processCPUPercent.map { String(format: "%.1f%%", $0) } ?? "—",
-                               detail: "Process CPU share", symbol: "cpu")
-                    MetricTile(title: "MEMORY", value: metrics.residentMemoryBytes.map { String(format: "%.0f MB", Double($0) / 1_048_576) } ?? "—",
+                    MetricTile(title: "OUTPUT FPS", value: outputMetric(metrics.measuredFPS),
+                               detail: outputDetail("Target \(model.project.document.settings.outputFrameRate) fps"), symbol: "speedometer")
+                    MetricTile(title: "CPU SUBMISSION", value: model.outputs.openOutputIDs.isEmpty ? "Idle" : metricMilliseconds(metrics.averageSubmissionMilliseconds),
+                               detail: outputDetail("Render command preparation"), symbol: "clock")
+                    MetricTile(title: "GPU TIME", value: metrics.averageGPUTimingMilliseconds.map { String(format: "%.2f ms", $0) }
+                                ?? (model.outputs.openOutputIDs.isEmpty ? "Idle" : "Sampling…"),
+                               detail: outputDetail("Metal command buffer timing"), symbol: "gauge.with.dots.needle.67percent")
+                    MetricTile(title: "PROCESS CPU", value: metrics.processCPUPercent.map { String(format: "%.1f%%", $0) } ?? "Sampling…",
+                               detail: "One CPU core = 100%", symbol: "cpu")
+                    MetricTile(title: "MEMORY", value: metrics.residentMemoryBytes.map { String(format: "%.0f MB", Double($0) / 1_048_576) } ?? "Sampling…",
                                detail: "Resident process memory", symbol: "memorychip")
-                    MetricTile(title: "LATE SUBMISSIONS", value: "\(metrics.lateSubmissions)", detail: "Over target frame interval", symbol: "exclamationmark.triangle")
+                    MetricTile(title: "LATE SUBMISSIONS", value: model.outputs.openOutputIDs.isEmpty ? "Idle" : "\(metrics.lateSubmissions)",
+                               detail: outputDetail("Over target frame interval"), symbol: "exclamationmark.triangle")
                     MetricTile(title: "DROPPED FRAMES", value: "\(metrics.droppedFrames)", detail: "Skipped under GPU backpressure", symbol: "rectangle.slash")
                     MetricTile(title: "ACTIVE GPU", value: metrics.activeGPU, detail: "Metal device", symbol: "cpu")
                 }
@@ -1537,20 +1914,32 @@ private struct DiagnosticsWorkspacePanel: View {
                     diagnosticRow("GPU utilization", "Not exposed by the selected Metal counter set")
                     diagnosticRow("VRAM usage", "Not reported by this GPU driver")
                     diagnosticRow("Source-frame memory estimate", String(format: "%.1f MB", estimatedSourceMemoryMB))
-                    diagnosticRow("Physical displays", "\(model.project.physicalDisplays.count) connected")
-                    diagnosticRow("NDI runtime", model.ndi.status)
-                    diagnosticRow("NDI format", "\(model.ndi.resolution) · \(model.ndi.frameRate)")
+                    diagnosticRow("Displays", "\(model.project.physicalDisplays.count) connected · \(model.outputs.openOutputIDs.count) projector window(s) open")
+                    diagnosticRow("Output state", model.outputs.status)
+                    diagnosticRow("NDI runtime", model.ndi.runtimeAvailable ? "Loaded" : model.ndi.status)
+                    diagnosticRow("NDI discovery", "\(model.ndi.sources.count) source(s) · \(model.ndi.localNetworkPermissionStatus.title)")
+                    diagnosticRow("NDI receiver", model.ndi.status)
+                    diagnosticRow("NDI receiver counters", model.ndi.receiverDiagnostics)
+                    diagnosticRow("NDI video format", model.ndi.hasVideoFrame
+                        ? "\(model.ndi.resolution) · \(model.ndi.frameRate) · alpha \(model.ndi.hasAlpha ? "yes" : "no")"
+                        : "Waiting for the first decoded frame")
+                    diagnosticRow("NDI preview", model.ndi.previewStatus)
+                    diagnosticRow("NDI preview counters", model.ndi.previewDiagnostics)
+                    diagnosticRow("Media library", "\(model.project.document.media.count) source(s) · \(activeMedia.count) visible")
                     if activeMedia.isEmpty {
-                        diagnosticRow("Active media decoders", "None")
+                        diagnosticRow("Visible media decoders", "No visible source is assigned to a surface")
                     } else {
                         ForEach(activeMedia) { asset in
                             diagnosticRow(asset.name, asset.kind == .ndi
-                                ? (model.ndi.isConnected ? "NDI · connected" : "NDI · waiting")
-                                : (model.mediaDeck.decoderStatus[asset.id] ?? "AVFoundation · ready"))
+                                ? (model.ndi.hasVideoFrame ? "NDI · receiving frames" : model.ndi.status)
+                                : (model.mediaDeck.decoderStatus[asset.id] ?? "Waiting for decoder status"))
                         }
                     }
                     diagnosticRow("Output windows", model.outputs.status)
                     diagnosticRow("HTTP control", model.http.status)
+                    diagnosticRow("HTTP bind", model.project.document.settings.httpEnabled
+                        ? "\(model.project.document.settings.httpBindAddress):\(model.project.document.settings.httpPort)"
+                        : "Disabled")
                 }
                 .padding(14).background(ProMapPalette.panel, in: RoundedRectangle(cornerRadius: 10))
                 Text("Unavailable hardware counters are shown as unavailable; ProMap does not estimate GPU utilization or VRAM.")
@@ -1559,14 +1948,93 @@ private struct DiagnosticsWorkspacePanel: View {
             .padding(18)
         }
         .background(ProMapPalette.background)
+        .onAppear { metrics.startSystemSampling() }
     }
 
     private func diagnosticRow(_ title: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(title).font(.system(size: 10, weight: .medium)).foregroundStyle(ProMapPalette.secondary)
             Spacer(minLength: 10)
-            Text(value).font(.system(size: 10, weight: .medium)).multilineTextAlignment(.trailing).lineLimit(2)
+            Text(value).font(.system(size: 10, weight: .medium)).multilineTextAlignment(.trailing).lineLimit(3)
         }
+    }
+
+    private var updatedAtLabel: String {
+        guard let date = metrics.reportUpdatedAt else { return "Collecting live system data…" }
+        return "Updated \(DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .medium))"
+    }
+
+    private func outputMetric(_ value: Double) -> String {
+        guard !model.outputs.openOutputIDs.isEmpty else { return "Idle" }
+        return value > 0 ? String(format: "%.1f", value) : "Sampling…"
+    }
+
+    private func metricMilliseconds(_ value: Double) -> String {
+        value > 0 ? String(format: "%.2f ms", value) : "Sampling…"
+    }
+
+    private func outputDetail(_ detail: String) -> String {
+        model.outputs.openOutputIDs.isEmpty ? "Open a projector window to collect render metrics" : detail
+    }
+
+    private func copyDiagnosticReport() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(diagnosticReport, forType: .string)
+    }
+
+    private var diagnosticReport: String {
+        let settings = model.project.document.settings
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
+        let generatedAt = ISO8601DateFormatter().string(from: Date())
+        let memory = metrics.residentMemoryBytes.map { String(format: "%.0f MB", Double($0) / 1_048_576) } ?? "not sampled"
+        let cpu = metrics.processCPUPercent.map { String(format: "%.1f%%", $0) } ?? "not sampled"
+        let gpuTime = metrics.averageGPUTimingMilliseconds.map { String(format: "%.2f ms", $0) } ?? "no recent GPU sample"
+        let mediaLines = model.project.document.media.map { asset in
+            let type = asset.kind == .ndi ? "NDI" : "Media"
+            let status = asset.kind == .ndi
+                ? (model.ndi.hasVideoFrame ? "Receiving frames" : model.ndi.status)
+                : (model.mediaDeck.decoderStatus[asset.id] ?? "No decoder status")
+            return "  - \(asset.name) [\(type)]: \(status)"
+        }
+        return ([
+            "ProMap Diagnostic Report",
+            "Generated: \(generatedAt)",
+            "App: \(version) (\(build))",
+            "macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "",
+            "Rendering",
+            "  GPU: \(metrics.activeGPU)",
+            "  Output: \(model.outputs.status) · \(model.outputs.openOutputIDs.count) window(s)",
+            "  FPS: \(metrics.measuredFPS > 0 ? String(format: "%.1f", metrics.measuredFPS) : "idle") · target \(settings.outputFrameRate)",
+            "  CPU submission: \(metricMilliseconds(metrics.averageSubmissionMilliseconds))",
+            "  GPU time: \(gpuTime)",
+            "  Process CPU: \(cpu) · memory: \(memory)",
+            "  Late submissions: \(metrics.lateSubmissions) · dropped frames: \(metrics.droppedFrames)",
+            "  Frame-buffer estimate: \(String(format: "%.1f MB", estimatedSourceMemoryMB))",
+            "",
+            "NDI",
+            "  Runtime: \(model.ndi.runtimeAvailable ? "loaded" : "unavailable")",
+            "  Status: \(model.ndi.status)",
+            "  Local Network: \(model.ndi.localNetworkPermissionStatus.title) — \(model.ndi.localNetworkPermissionStatus.detail)",
+            "  Discovered sources: \(model.ndi.sources.count)",
+            "  Receiver: \(model.ndi.receiverDiagnostics)",
+            "  Video: \(model.ndi.hasVideoFrame ? "\(model.ndi.resolution) · \(model.ndi.frameRate)" : "no frame received")",
+            "  Preview: \(model.ndi.previewStatus) · \(model.ndi.previewDiagnostics)",
+            "",
+            "Media",
+            "  Library: \(model.project.document.media.count) asset(s) · \(activeMedia.count) visible",
+            mediaLines.isEmpty ? "  No media assets" : mediaLines.joined(separator: "\n"),
+            "",
+            "Displays",
+            "  Physical displays: \(model.project.physicalDisplays.count)",
+            "  Configured outputs: \(model.project.document.outputs.count)",
+            "",
+            "HTTP external control",
+            "  Enabled: \(settings.httpEnabled)",
+            "  Bind: \(settings.httpBindAddress):\(settings.httpPort)",
+            "  Status: \(model.http.status)"
+        ]).joined(separator: "\n")
     }
 
     private var activeMedia: [MediaAsset] {
@@ -1648,6 +2116,7 @@ private struct QuickSettingsPanel: View {
 
 private enum SettingsCategory: String, CaseIterable, Identifiable {
     case general = "General"
+    case permissions = "Permissions"
     case rendering = "Rendering"
     case outputs = "Outputs"
     case ndi = "NDI"
@@ -1657,6 +2126,7 @@ private enum SettingsCategory: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .general: "gearshape"
+        case .permissions: "checkmark.shield"
         case .rendering: "sparkles.tv"
         case .outputs: "display.2"
         case .ndi: "dot.radiowaves.left.and.right"
@@ -1692,7 +2162,7 @@ struct SettingsWorkspaceView: View {
                 Picker("Category", selection: $category) {
                     ForEach(SettingsCategory.allCases) { item in Text(item.rawValue).tag(item) }
                 }
-                .pickerStyle(.segmented).frame(maxWidth: 500)
+                .pickerStyle(.segmented).frame(maxWidth: 650)
             }
             .padding(.horizontal, 18).padding(.vertical, 12)
             Rectangle().fill(ProMapPalette.border).frame(height: 1)
@@ -1700,6 +2170,7 @@ struct SettingsWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     switch category {
                     case .general: generalSettings
+                    case .permissions: permissionsSettings
                     case .rendering: renderingSettings
                     case .outputs: outputSettings
                     case .ndi: ndiSettings
@@ -1732,8 +2203,8 @@ struct SettingsWorkspaceView: View {
                         .textFieldStyle(.roundedBorder).frame(width: 240)
                 }
                 settingRow("Autosave interval") {
-                    Stepper("\(model.project.document.settings.autosaveSeconds) seconds",
-                            value: setting(\.autosaveSeconds), in: 15...300, step: 15).frame(width: 190)
+                    Stepper(autosaveIntervalLabel,
+                            value: setting(\.autosaveSeconds), in: 600...7_200, step: 300).frame(width: 190)
                 }
                 settingRow("Recovery snapshot") {
                     Text(model.project.recoveryAvailable ? "Available · restored at launch" : "Active · saved locally")
@@ -1767,31 +2238,106 @@ struct SettingsWorkspaceView: View {
         }
     }
 
+    private var permissionsSettings: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            settingsCard("LOCAL NETWORK ACCESS · NDI", symbol: "dot.radiowaves.left.and.right") {
+                HStack(alignment: .top, spacing: 9) {
+                    Image(systemName: localNetworkPermissionSymbol)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(localNetworkPermissionColor)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(model.ndi.localNetworkPermissionStatus.title)
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(model.ndi.localNetworkPermissionStatus.detail)
+                            .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        model.ndi.requestLocalNetworkPermission()
+                    } label: {
+                        Label(model.ndi.localNetworkPermissionStatus.isDenied ? "Check again" : "Request / check access",
+                              systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(InspectorActionStyle())
+                    Button {
+                        openPrivacySecuritySettings()
+                    } label: {
+                        Label("Open Privacy & Security", systemImage: "arrow.up.forward.app")
+                    }
+                    .buttonStyle(InspectorActionStyle())
+                }
+                Text("ProMap browses for the declared _ndi._tcp Bonjour service to start macOS's Local Network flow and verify that NDI discovery is permitted. On macOS 15 or later, the first browse can show a system prompt; earlier releases do not have this per-app privacy switch.")
+                    .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("If access was denied, enable ProMap under System Settings → Privacy & Security → Local Network, then run the check again. The browser reports permission for Bonjour discovery; it does not guarantee an NDI sender is currently online.")
+                    .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            settingsCard("FILES, DISPLAYS & HTTP CONTROL", symbol: "checkmark.shield") {
+                permissionExplanation("Media files", "Importing through the file chooser grants access to the files you select; Full Disk Access is not required.")
+                permissionExplanation("Projector outputs", "ProMap opens its own display windows. Screen Recording permission is not required.")
+                permissionExplanation("HTTP external control", "Incoming TCP control does not use the Local Network privacy grant. If another device cannot connect, check the HTTP listener status, bind address, port and macOS Firewall.")
+                permissionExplanation("Other privacy access", "This build does not require Camera, Microphone or Accessibility permission.")
+            }
+        }
+    }
+
     private var renderingSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
             settingsCard("PERFORMANCE PROFILE", symbol: "speedometer") {
                 settingRow("Output frame rate") {
                     Picker("FPS", selection: setting(\.outputFrameRate)) {
-                        Text("30 fps · performance").tag(30)
-                        Text("60 fps · smooth motion").tag(60)
+                        Text("15 fps").tag(15)
+                        Text("24 fps").tag(24)
+                        Text("30 fps").tag(30)
+                        Text("60 fps").tag(60)
                     }
                     .labelsHidden().pickerStyle(.segmented).frame(width: 260)
                 }
+                settingRow("Output render scale") {
+                    Picker("Output render scale", selection: setting(\.outputRenderScale)) {
+                        Text("50% · fastest").tag(0.5)
+                        Text("75% · balanced").tag(0.75)
+                        Text("100% · native").tag(1.0)
+                    }
+                    .labelsHidden().pickerStyle(.segmented).frame(width: 320)
+                }
                 settingRow("Preview frame rate") {
-                    Text("Shares the output render loop").font(.system(size: 10)).foregroundStyle(ProMapPalette.secondary)
+                    Picker("Preview FPS", selection: setting(\.previewFrameRate)) {
+                        Text("6").tag(6)
+                        Text("10").tag(10)
+                        Text("12").tag(12)
+                        Text("15").tag(15)
+                        Text("20").tag(20)
+                        Text("30").tag(30)
+                    }
+                    .labelsHidden().frame(width: 260)
+                }
+                settingRow("Preview render scale") {
+                    Picker("Preview render scale", selection: setting(\.previewRenderScale)) {
+                        Text("25%").tag(0.25)
+                        Text("50%").tag(0.5)
+                        Text("75%").tag(0.75)
+                        Text("100%").tag(1.0)
+                    }
+                    .labelsHidden().frame(width: 260)
                 }
                 settingRow("Output resolution") {
-                    Text("Set per virtual canvas; physical displays use native mode")
+                    Text("Per canvas; scale lowers internal render resolution")
                         .font(.system(size: 10)).foregroundStyle(ProMapPalette.secondary).multilineTextAlignment(.trailing)
                 }
+                Text("Preview defaults to 12 fps at half resolution. Output defaults to 75%; lower it if rendering cannot hold its target frame rate.")
+                    .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)
                 settingRow("Metal GPU") {
                     Text(RenderDiagnostics.shared.activeGPU).font(.system(size: 10, weight: .medium)).lineLimit(1)
                 }
             }
             settingsCard("MEDIA", symbol: "film") {
                 settingRow("Decoding") { Text("AVFoundation hardware-accelerated decoding when available").font(.system(size: 10)).foregroundStyle(ProMapPalette.secondary) }
-                settingRow("Playback") { Text("Local videos loop by default; source audio is muted by default").font(.system(size: 10)).foregroundStyle(ProMapPalette.secondary) }
-                settingRow("Rendering") { Text("Metal projective warping · black outside surfaces").font(.system(size: 10)).foregroundStyle(ProMapPalette.secondary) }
+                settingRow("Playback") { Text("Local videos loop by default and remain muted; there is no audio routing").font(.system(size: 10)).foregroundStyle(ProMapPalette.secondary) }
+                settingRow("Rendering") { Text("Metal projective warping · black outside surfaces · scaled render targets").font(.system(size: 10)).foregroundStyle(ProMapPalette.secondary) }
             }
             settingsCard("CALIBRATION", symbol: "scope") {
                 settingRow("Outline brightness") {
@@ -1936,13 +2482,24 @@ struct SettingsWorkspaceView: View {
                     Spacer()
                     Text("\(model.ndi.sources.count) found").font(.system(size: 9, design: .monospaced)).foregroundStyle(ProMapPalette.secondary)
                 }
+                Text("Live receiver · \(model.ndi.receiverDiagnostics)")
+                    .font(.system(size: 8, design: .monospaced)).foregroundStyle(ProMapPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if model.ndi.previewSource != nil {
+                    Text("Preview receiver · \(model.ndi.previewDiagnostics)")
+                        .font(.system(size: 8, design: .monospaced)).foregroundStyle(ProMapPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if model.ndi.status.localizedCaseInsensitiveContains("waiting for video") {
+                    Text("The source is connected but has not sent a video frame. In FreeShow, enable NDI on the intended output and make that output active (Present).")
+                        .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 settingRow("Bandwidth") {
                     Picker("Bandwidth", selection: setting(\.ndiBandwidth)) {
                         Text("Highest quality").tag("Highest quality")
                         Text("Lowest bandwidth").tag("Lowest bandwidth")
                     }.labelsHidden().frame(width: 190)
                 }
-                settingRow("Audio") { Toggle("Enable NDI audio", isOn: setting(\.ndiAudioEnabled)).labelsHidden().toggleStyle(.switch).controlSize(.small) }
                 settingRow("Unavailable source") {
                     Picker("Fallback", selection: setting(\.ndiFallback)) {
                         ForEach(NDIFallback.allCases) { fallback in Text(fallback.rawValue).tag(fallback) }
@@ -1964,8 +2521,10 @@ struct SettingsWorkspaceView: View {
                     TextField("Manual source name", text: $sourceName).textFieldStyle(.roundedBorder)
                     TextField("NDI URL (optional)", text: $sourceURL).textFieldStyle(.roundedBorder)
                     Button("Add") {
-                        model.project.addNDISource(name: sourceName, url: sourceURL)
-                        if let id = model.project.selectedMediaID { model.project.selectMedia(id) }
+                        if let id = model.project.addNDISource(name: sourceName, url: sourceURL) {
+                            model.ndi.stopPreview()
+                            model.project.selectMedia(id)
+                        }
                         sourceName = ""; sourceURL = ""
                     }.buttonStyle(InspectorActionStyle())
                 }
@@ -1978,14 +2537,25 @@ struct SettingsWorkspaceView: View {
                                 Text(source.name).font(.system(size: 9, weight: .medium))
                                 Spacer()
                                 Text(source.url).font(.system(size: 8, design: .monospaced)).foregroundStyle(ProMapPalette.secondary).lineLimit(1)
-                                Button("Add") { model.project.addNDISource(name: source.name, url: source.url) }.buttonStyle(InspectorActionStyle())
+                                Button(model.ndi.previewSource?.id == source.id ? "Stop" : "Preview") {
+                                    model.ndi.preview(source, highestBandwidth: model.project.document.settings.ndiBandwidth == "Highest quality")
+                                }
+                                .buttonStyle(InspectorActionStyle())
+                                Button("Use") {
+                                    if let id = model.project.addNDISource(name: source.name, url: source.url) {
+                                        model.ndi.stopPreview()
+                                        model.project.selectMedia(id)
+                                    }
+                                }
+                                .buttonStyle(InspectorActionStyle())
+                                .help("Assign and connect this source to the selected surface")
                             }
                         }
                     }
                 }
             }
             settingsCard("SDK AVAILABILITY", symbol: "shippingbox") {
-                Text("NDI's macOS SDK/runtime is not bundled. Install the official Apple SDK, accept its license, and use an Intel-compatible x86_64 runtime. ProMap loads the runtime dynamically; discovery, decoding and audio remain optional.")
+                Text("NDI's macOS SDK/runtime is not bundled. Install the official Apple SDK/runtime, accept its license, and use an Intel-compatible x86_64 runtime. ProMap loads it dynamically for video-only input; discovery and receiving remain optional.")
                     .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -2013,8 +2583,14 @@ struct SettingsWorkspaceView: View {
                     .labelsHidden().frame(maxWidth: 260)
                 }
                 settingRow("Server status") {
-                    Text(model.http.status).font(.system(size: 9)).foregroundStyle(model.http.isRunning ? ProMapPalette.accent : ProMapPalette.secondary)
-                        .multilineTextAlignment(.trailing)
+                    HStack(spacing: 7) {
+                        Text(model.http.status).font(.system(size: 9))
+                            .foregroundStyle(model.http.isRunning ? ProMapPalette.accent : ProMapPalette.secondary)
+                            .multilineTextAlignment(.trailing)
+                        if model.project.document.settings.httpEnabled && !model.http.isRunning {
+                            Button("Retry") { model.http.start() }.buttonStyle(InspectorActionStyle())
+                        }
+                    }
                 }
                 VStack(alignment: .leading, spacing: 5) {
                     Text("API authentication token").font(.system(size: 10, weight: .medium))
@@ -2059,6 +2635,34 @@ struct SettingsWorkspaceView: View {
         }
     }
 
+    private var localNetworkPermissionColor: Color {
+        if model.ndi.localNetworkPermissionStatus.isAllowed { return ProMapPalette.accent }
+        if model.ndi.localNetworkPermissionStatus.isDenied { return ProMapPalette.red }
+        return ProMapPalette.amber
+    }
+
+    private var localNetworkPermissionSymbol: String {
+        if model.ndi.localNetworkPermissionStatus.isAllowed { return "checkmark.circle.fill" }
+        if model.ndi.localNetworkPermissionStatus.isDenied { return "xmark.octagon.fill" }
+        return "network"
+    }
+
+    private func permissionExplanation(_ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.system(size: 10, weight: .medium))
+            Text(detail).font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func openPrivacySecuritySettings() {
+        let settingsURL = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 13
+            ? "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_LocalNetwork"
+            : "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+        guard let url = URL(string: settingsURL) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     private func settingsCard<Content: View>(_ title: String, symbol: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
@@ -2070,6 +2674,11 @@ struct SettingsWorkspaceView: View {
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
         .background(ProMapPalette.panel, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(ProMapPalette.border, lineWidth: 1))
+    }
+
+    private var autosaveIntervalLabel: String {
+        let minutes = model.project.document.settings.autosaveSeconds / 60
+        return minutes.isMultiple(of: 60) ? "\(minutes / 60) hour\(minutes == 60 ? "" : "s")" : "\(minutes) minutes"
     }
 
     private func settingRow<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

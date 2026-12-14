@@ -9,6 +9,12 @@ final class ExternalControlServer: ObservableObject {
 
     private let project: ProjectStore
     private var listener: NWListener?
+    private var listenerGeneration: UInt64 = 0
+    private var pendingListener: (generation: UInt64, port: UInt16, bindAddress: String)?
+    private var waitingForListenerCancellation = false
+    private var retryWorkItem: DispatchWorkItem?
+    private var retryAttempt = 0
+    private let maximumRetryAttempts = 5
 
     init(project: ProjectStore) { self.project = project }
 
@@ -17,18 +23,43 @@ final class ExternalControlServer: ObservableObject {
     }
 
     func start() {
-        stop()
         let settings = project.document.settings
-        guard let port = NWEndpoint.Port(rawValue: settings.httpPort) else {
+        guard NWEndpoint.Port(rawValue: settings.httpPort) != nil else {
             status = "Invalid HTTP port"
             return
         }
+
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
+        retryAttempt = 0
+        listenerGeneration &+= 1
+        let generation = listenerGeneration
+        isRunning = false
+        status = "Starting HTTP control…"
+
+        if waitingForListenerCancellation {
+            pendingListener = (generation, settings.httpPort, settings.httpBindAddress)
+            return
+        }
+        if let previousListener = listener {
+            listener = nil
+            pendingListener = (generation, settings.httpPort, settings.httpBindAddress)
+            waitingForListenerCancellation = true
+            previousListener.cancel()
+            return
+        }
+        startListener(port: settings.httpPort, bindAddress: settings.httpBindAddress, generation: generation)
+    }
+
+    private func startListener(port rawPort: UInt16, bindAddress: String, generation: UInt64) {
+        guard generation == listenerGeneration,
+              let port = NWEndpoint.Port(rawValue: rawPort) else { return }
         do {
             let parameters = NWParameters.tcp
-            let host: NWEndpoint.Host = settings.httpBindAddress == "0.0.0.0"
-                ? .ipv4(.any) : NWEndpoint.Host(settings.httpBindAddress)
+            let host: NWEndpoint.Host = bindAddress == "0.0.0.0"
+                ? .ipv4(.any) : NWEndpoint.Host(bindAddress)
             parameters.requiredLocalEndpoint = .hostPort(host: host, port: port)
-            let server = try NWListener(using: parameters, on: port)
+            let server = try NWListener(using: parameters)
             server.newConnectionHandler = { [weak self] connection in
                 connection.start(queue: .main)
                 Task { @MainActor [weak self] in
@@ -36,31 +67,92 @@ final class ExternalControlServer: ObservableObject {
                 }
             }
             server.stateUpdateHandler = { [weak self] state in
-                DispatchQueue.main.async {
-                    switch state {
-                    case .ready:
-                        self?.isRunning = true
-                        self?.status = "Listening on port \(settings.httpPort)"
-                    case .failed(let error):
-                        self?.isRunning = false
-                        self?.status = "HTTP error: \(error.localizedDescription)"
-                    case .cancelled:
-                        self?.isRunning = false
-                    default: break
-                    }
+                Task { @MainActor [weak self] in
+                    self?.handleListenerState(state, generation: generation, port: rawPort)
                 }
             }
             listener = server
             server.start(queue: .main)
         } catch {
             isRunning = false
-            status = "Could not start HTTP control: \(error.localizedDescription)"
+            scheduleRetry(port: rawPort, bindAddress: bindAddress, generation: generation,
+                          message: error.localizedDescription)
         }
     }
 
+    private func handleListenerState(_ state: NWListener.State, generation: UInt64, port: UInt16) {
+        if case .cancelled = state, waitingForListenerCancellation {
+            waitingForListenerCancellation = false
+            guard let pendingListener else { return }
+            self.pendingListener = nil
+            guard pendingListener.generation == listenerGeneration else { return }
+            startListener(port: pendingListener.port,
+                          bindAddress: pendingListener.bindAddress,
+                          generation: pendingListener.generation)
+            return
+        }
+        guard generation == listenerGeneration else { return }
+        switch state {
+        case .ready:
+            retryWorkItem?.cancel()
+            retryWorkItem = nil
+            retryAttempt = 0
+            isRunning = true
+            status = "Listening on port \(port)"
+        case .failed(let error):
+            isRunning = false
+            let failedListener = listener
+            listener = nil
+            failedListener?.cancel()
+            scheduleRetry(port: port,
+                          bindAddress: project.document.settings.httpBindAddress,
+                          generation: generation,
+                          message: error.localizedDescription)
+        case .cancelled:
+            isRunning = false
+        default:
+            break
+        }
+    }
+
+    private func scheduleRetry(port: UInt16, bindAddress: String, generation: UInt64, message: String) {
+        guard generation == listenerGeneration,
+              project.document.settings.httpEnabled,
+              project.document.settings.httpPort == port,
+              project.document.settings.httpBindAddress == bindAddress else { return }
+        guard retryAttempt < maximumRetryAttempts else {
+            status = "HTTP error: \(message) · automatic retries exhausted"
+            return
+        }
+
+        retryAttempt += 1
+        let delay = pow(2.0, Double(retryAttempt - 1))
+        status = "HTTP error: \(message) · retrying in \(Int(delay))s (\(retryAttempt)/\(maximumRetryAttempts))"
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  generation == self.listenerGeneration,
+                  self.project.document.settings.httpEnabled,
+                  self.project.document.settings.httpPort == port,
+                  self.project.document.settings.httpBindAddress == bindAddress else { return }
+            self.retryWorkItem = nil
+            self.startListener(port: port, bindAddress: bindAddress, generation: generation)
+        }
+        retryWorkItem?.cancel()
+        retryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     func stop() {
-        listener?.cancel()
-        listener = nil
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
+        retryAttempt = 0
+        listenerGeneration &+= 1
+        pendingListener = nil
+        if let listener {
+            self.listener = nil
+            waitingForListenerCancellation = true
+            listener.cancel()
+        }
         isRunning = false
         if !project.document.settings.httpEnabled { status = "HTTP control is off" }
     }

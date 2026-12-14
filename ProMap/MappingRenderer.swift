@@ -45,6 +45,7 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
     private var nextUniformBufferIndex = 0
     private var textureCache: CVMetalTextureCache?
     private let blackTexture: MTLTexture
+    private var drawableSize = CGSize.zero
     var outputID: UUID
     private let isPreview: Bool
 
@@ -104,6 +105,7 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         if project.isFrozen && !isPreview { return }
+        drawableSize = view.drawableSize
         let submissionStart = CACurrentMediaTime()
         guard let drawable = view.currentDrawable,
               let pass = view.currentRenderPassDescriptor,
@@ -262,7 +264,27 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(texture, index: 0)
         encoder.setFragmentTexture(alphaTexture, index: 1)
         encoder.setFragmentTexture(previousTexture, index: 2)
+        encoder.setScissorRect(Self.scissorRect(corners: surface.corners, drawableSize: drawableSize))
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    private static func scissorRect(corners: [MappingPoint], drawableSize: CGSize) -> MTLScissorRect {
+        let width = max(1, Int(drawableSize.width.rounded(.down)))
+        let height = max(1, Int(drawableSize.height.rounded(.down)))
+        guard corners.count == 4 else { return MTLScissorRect(x: 0, y: 0, width: width, height: height) }
+        let first = corners[0]
+        let second = corners[1]
+        let third = corners[2]
+        let fourth = corners[3]
+        let minimumX = min(min(first.x, second.x), min(third.x, fourth.x))
+        let maximumX = max(max(first.x, second.x), max(third.x, fourth.x))
+        let minimumY = min(min(first.y, second.y), min(third.y, fourth.y))
+        let maximumY = max(max(first.y, second.y), max(third.y, fourth.y))
+        let x = min(max(Int((minimumX * Double(width)).rounded(.down)), 0), width - 1)
+        let y = min(max(Int((minimumY * Double(height)).rounded(.down)), 0), height - 1)
+        let maximumPixelX = min(max(Int((maximumX * Double(width)).rounded(.up)), x + 1), width)
+        let maximumPixelY = min(max(Int((maximumY * Double(height)).rounded(.up)), y + 1), height)
+        return MTLScissorRect(x: x, y: y, width: maximumPixelX - x, height: maximumPixelY - y)
     }
 
     private func makeTexture(from pixelBuffer: CVPixelBuffer, retained: inout [CVMetalTexture]) -> MTLTexture? {
@@ -355,43 +377,7 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
     }
 
     private static func inverseHomography(_ points: [MappingPoint]) -> [Double]? {
-        guard points.count == 4 else { return nil }
-        let source = [MappingPoint(0, 0), MappingPoint(1, 0), MappingPoint(1, 1), MappingPoint(0, 1)]
-        var matrix = [[Double]]()
-        var result = [Double]()
-        for index in 0..<4 {
-            let u = source[index].x, v = source[index].y
-            let x = points[index].x, y = points[index].y
-            matrix.append([u, v, 1, 0, 0, 0, -u * x, -v * x]); result.append(x)
-            matrix.append([0, 0, 0, u, v, 1, -u * y, -v * y]); result.append(y)
-        }
-        guard let h = solve(matrix, result) else { return nil }
-        let a = h[0], b = h[1], c = h[2]
-        let d = h[3], e = h[4], f = h[5]
-        let g = h[6], k = h[7]
-        let determinant = a * (e - f * k) - b * (d - f * g) + c * (d * k - e * g)
-        guard abs(determinant) > 1e-9 else { return nil }
-        return [
-            (e - f * k) / determinant, (c * k - b) / determinant, (b * f - c * e) / determinant,
-            (f * g - d) / determinant, (a - c * g) / determinant, (c * d - a * f) / determinant,
-            (d * k - e * g) / determinant, (b * g - a * k) / determinant, (a * e - b * d) / determinant
-        ]
-    }
-
-    private static func solve(_ matrix: [[Double]], _ vector: [Double]) -> [Double]? {
-        var values = matrix.enumerated().map { $0.element + [vector[$0.offset]] }
-        for column in 0..<vector.count {
-            guard let pivot = (column..<vector.count).max(by: { abs(values[$0][column]) < abs(values[$1][column]) }),
-                  abs(values[pivot][column]) > 1e-10 else { return nil }
-            values.swapAt(column, pivot)
-            let scale = values[column][column]
-            for index in column...vector.count { values[column][index] /= scale }
-            for row in 0..<vector.count where row != column {
-                let factor = values[row][column]
-                for index in column...vector.count { values[row][index] -= factor * values[column][index] }
-            }
-        }
-        return values.map { $0[vector.count] }
+        MappingHomography.outputToSourceMatrix(corners: points)
     }
 }
 
@@ -401,6 +387,7 @@ struct MetalOutputView: NSViewRepresentable {
     let ndi: NDIController
     let outputID: UUID
     var frameRate: Int = 30
+    var renderScale: Double = 1
     var isPreview: Bool = true
 
     func makeCoordinator() -> MappingRenderer? {
@@ -408,7 +395,7 @@ struct MetalOutputView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        let view = ScaledMTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
         view.delegate = context.coordinator
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColorMake(0, 0, 0, 1)
@@ -416,12 +403,44 @@ struct MetalOutputView: NSViewRepresentable {
         view.preferredFramesPerSecond = frameRate
         view.enableSetNeedsDisplay = false
         view.isPaused = false
-        view.autoResizeDrawable = true
+        view.autoResizeDrawable = false
+        view.renderScale = renderScale
         return view
     }
 
     func updateNSView(_ view: MTKView, context: Context) {
         context.coordinator?.outputID = outputID
         view.preferredFramesPerSecond = frameRate
+        (view as? ScaledMTKView)?.renderScale = renderScale
+    }
+}
+
+private final class ScaledMTKView: MTKView {
+    var renderScale = 1.0 {
+        didSet { updateDrawableResolution() }
+    }
+
+    override func layout() {
+        super.layout()
+        updateDrawableResolution()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateDrawableResolution()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateDrawableResolution()
+    }
+
+    private func updateDrawableResolution() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        let qualityScale = CGFloat(min(max(renderScale, 0.25), 1))
+        let size = CGSize(width: max(1, (bounds.width * scale * qualityScale).rounded()),
+                          height: max(1, (bounds.height * scale * qualityScale).rounded()))
+        if drawableSize != size { drawableSize = size }
     }
 }

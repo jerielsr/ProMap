@@ -52,11 +52,28 @@ final class ProMapAppModel: ObservableObject {
                 self.synchronize(self.project.document)
             }
             .store(in: &cancellables)
+        ndi.$isConnected
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.synchronize(self.project.document)
+            }
+            .store(in: &cancellables)
+        ndi.$hasVideoFrame
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.synchronize(self.project.document)
+            }
+            .store(in: &cancellables)
     }
 
     func start() {
         guard !started else { return }
         started = true
+        RenderDiagnostics.shared.startSystemSampling()
         project.isBlackout = project.document.settings.blackoutOnLaunch
         synchronize(project.document)
     }
@@ -69,7 +86,9 @@ final class ProMapAppModel: ObservableObject {
         let transitionIDs = Set(project.transitionFrom.filter(\.isVisible).compactMap(\.sourceID))
         let previewScene = project.previewSceneID.flatMap { id in document.scenes.first(where: { $0.id == id }) }
         let previewIDs = Set(previewScene?.surfaceStates.filter(\.isVisible).compactMap(\.sourceID) ?? [])
-        mediaDeck.setActive(liveIDs.union(transitionIDs), previewIDs: previewIDs)
+        if document.settings.ndiEnabled {
+            ndi.checkLocalNetworkPermissionIfNeeded()
+        }
         ndi.configure(enabled: document.settings.ndiEnabled, extraIPs: document.settings.ndiExtraIPs)
         if !document.settings.ndiEnabled { lastNDIKey = "" }
         let liveNDIAsset = document.surfaces.filter(\.isVisible).compactMap({ surface in
@@ -82,8 +101,14 @@ final class ProMapAppModel: ObservableObject {
             document.media.first(where: { $0.id == state.sourceID && $0.kind == .ndi })
         }).first
         let activeNDIAsset = liveNDIAsset ?? transitionNDIAsset ?? previewNDIAsset
-        ndi.setAudioEnabled(document.settings.ndiEnabled &&
-                            (liveNDIAsset != nil || transitionNDIAsset != nil) && document.settings.ndiAudioEnabled)
+        var activeMediaIDs = liveIDs.union(transitionIDs)
+        if activeNDIAsset != nil,
+           document.settings.ndiFallback == .fallbackMedia,
+           ndi.frame(fallback: .fallbackMedia) == nil,
+           let fallbackMediaID = document.settings.ndiFallbackMediaID {
+            activeMediaIDs.insert(fallbackMediaID)
+        }
+        mediaDeck.setActive(activeMediaIDs, previewIDs: previewIDs)
         if document.settings.ndiEnabled, let asset = activeNDIAsset {
             let key = "\(asset.path)|\(asset.ndiURL)|\(document.settings.ndiBandwidth)|\(document.settings.ndiExtraIPs)"
             if key != lastNDIKey {
@@ -98,11 +123,10 @@ final class ProMapAppModel: ObservableObject {
         let httpSettings = document.settings
         if lastHTTPSettings?.httpEnabled != httpSettings.httpEnabled ||
             lastHTTPSettings?.httpPort != httpSettings.httpPort ||
-            lastHTTPSettings?.httpBindAddress != httpSettings.httpBindAddress ||
-            lastHTTPSettings?.httpToken != httpSettings.httpToken {
-            lastHTTPSettings = httpSettings
+            lastHTTPSettings?.httpBindAddress != httpSettings.httpBindAddress {
             http.configure()
         }
+        lastHTTPSettings = httpSettings
     }
 }
 

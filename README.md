@@ -26,13 +26,13 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 1. Import images and videos from **Sources**. Local video uses AVFoundation; stills are uploaded once to Metal-compatible pixel buffers.
 2. Select a surface and assign a source. Add surfaces to divide one output canvas into independently assigned regions.
 3. Drag numbered corner handles or enter normalized X/Y coordinates for perspective correction. Use the Inspector to move, scale, rotate, reset or lock a surface.
-4. Select a physical display in **Settings → Outputs**, then open assigned projectors. An unassigned output remains a logical canvas visible in the control preview.
+4. Select a physical display in **Settings → Outputs**, then open assigned projectors. An unassigned output remains a logical canvas visible in the control preview. Disconnecting a projector hides and releases its renderer without closing an animated `NSWindow`; its assignment is kept for a safe manual or configured reconnect.
 5. Use **Calibrate** for white fill, RGB bars, checkerboard, grid, outlines and black-level patterns. Output starts black; use **Restore** when it is safe to show content.
 6. Capture scenes from **Scenes & Cues**. Scene recall restores source assignments and visibility, not physical mapping geometry.
 
 ## Masks
 
-Surface input masks use source coordinates before keystone warping. Surface output masks and global exclusions use projector coordinates after warping. Polygon points are editable in the Inspector and on-canvas; masks support include, subtract and intersect operations, inversion, feathering, expansion and contraction. Image alpha/luminance masks can be attached to a surface. The area outside mapped surfaces remains black.
+Surface input masks use source coordinates before keystone warping. Surface output masks and global exclusions use projector coordinates after warping. Select a mask to highlight its outline and large, high-contrast point handles. Drag handles, click any mask edge to insert a vertex, or use the `+` button beside a point to insert before that specific edge; the point list also supports exact X/Y entry and removing extra vertices. **Reset** returns the polygon to its default rectangle. The Mapping toolbar has Undo/Redo for project edits, with continuous drags grouped into a single undo step. Masks support include, subtract and intersect operations, inversion, feathering, expansion and contraction. Image alpha/luminance masks can be attached to a surface. The area outside mapped surfaces remains black.
 
 ## Outputs
 
@@ -44,9 +44,15 @@ The calibration menu provides white fill, RGB bars, checkerboard, numbered grid,
 
 ## Optional NDI
 
-Install the official NDI SDK/runtime for Apple, accept its license, and ensure an Intel-compatible runtime can be loaded. ProMap checks common NDI runtime locations dynamically. In **Settings → NDI**, enable the subsystem, choose bandwidth/fallback/audio preferences, enter extra NDI host IPs if discovery requires them, or add a source by its advertised name/manual URL. The official finder accepts extra host IPs; macOS chooses the network route/interface for an address. The public receiver API used here does not expose interface binding or a generic latency-mode control, so ProMap does not pretend to set either. NDI source frames report dimensions, frame rate and alpha when the sender provides it. A stale source can hold the last frame, display black, or use a selected local fallback clip; a receiver stays configured so that it can resume after a network interruption.
+Install the official NDI SDK/runtime for Apple, accept its license, and ensure an Intel-compatible runtime can be loaded. ProMap checks common NDI runtime locations dynamically. In **Settings → NDI**, enable the subsystem, choose bandwidth/fallback preferences, enter extra NDI host IPs if discovery requires them, or add a source by its advertised name/manual URL. The official finder accepts extra host IPs; macOS chooses the network route/interface for an address. The public receiver API used here does not expose interface binding or a generic latency-mode control, so ProMap does not pretend to set either. NDI source frames report dimensions, frame rate and alpha when the sender provides it. A stale source can hold the last frame, display black, or use a selected local fallback clip; a receiver stays configured so that it can resume after a network interruption.
 
-The NDI SDK/runtime is a separate vendor download. ProMap does not silently install it, bundle it, or bypass its licensing requirements.
+The NDI SDK/runtime is a separate vendor download. ProMap does not silently install it, bundle it, or bypass its licensing requirements. NDI is video-only in this performance-focused build: audio capture/playback is omitted.
+
+## Performance controls
+
+In **Settings → Rendering**, choose output frame rate (15/24/30/60 fps), output render scale (50/75/100%), preview frame rate (6–30 fps), and preview render scale (25/50/75/100%). The defaults are 30 fps, 75% output resolution, 12 fps, and 50% preview resolution. Lower internal render scales are stretched to the selected display size; they trade sharpness for GPU headroom. Each mapped surface is scissor-bounded to its corner extents to avoid shading the unused projector canvas.
+
+In **Settings → General**, autosave is configurable from 10 minutes to 2 hours in 5-minute increments and defaults to 10 minutes.
 
 ## Scenes and cues
 

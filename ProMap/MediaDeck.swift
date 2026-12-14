@@ -50,7 +50,6 @@ final class MediaDeck: ObservableObject {
             if let entry = entries[asset.id] {
                 let loopSettingChanged = entry.asset.loops != asset.loops
                 entry.asset = asset
-                entry.player?.isMuted = !asset.audioEnabled || (previewIDs.contains(asset.id) && !liveIDs.contains(asset.id))
                 if loopSettingChanged {
                     if let observer = entry.endObserver { NotificationCenter.default.removeObserver(observer) }
                     entry.endObserver = nil
@@ -81,10 +80,11 @@ final class MediaDeck: ObservableObject {
             } else {
                 let player = AVPlayer(url: url)
                 player.actionAtItemEnd = .pause
-                player.isMuted = !asset.audioEnabled
+                player.isMuted = true
                 let attributes: [String: Any] = [
                     kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                    kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                    kCVPixelBufferMetalCompatibilityKey as String: true
                 ]
                 let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attributes)
                 player.currentItem?.add(output)
@@ -104,10 +104,6 @@ final class MediaDeck: ObservableObject {
         }
     }
 
-    func updateAudio(assetID: UUID, enabled: Bool) {
-        entries[assetID]?.player?.isMuted = !enabled || (previewIDs.contains(assetID) && !liveIDs.contains(assetID))
-    }
-
     func setActive(_ ids: Set<UUID>, previewIDs: Set<UUID> = []) {
         let active = ids.union(previewIDs)
         for id in activeIDs.subtracting(active) { pause(assetID: id) }
@@ -119,10 +115,6 @@ final class MediaDeck: ObservableObject {
         activeIDs = active
         liveIDs = ids
         self.previewIDs = previewIDs
-        for id in active {
-            guard let entry = entries[id], let player = entry.player else { continue }
-            player.isMuted = !entry.asset.audioEnabled || (previewIDs.contains(id) && !ids.contains(id))
-        }
     }
 
     func setFrozen(_ frozen: Bool) {
@@ -138,7 +130,7 @@ final class MediaDeck: ObservableObject {
     func play(assetID: UUID) {
         guard let entry = entries[assetID] else { return }
         if let player = entry.player {
-            player.isMuted = !entry.asset.audioEnabled || (previewIDs.contains(assetID) && !liveIDs.contains(assetID))
+            player.isMuted = true
             player.play()
             decoderStatus[assetID] = "Playing"
         }
@@ -183,7 +175,8 @@ final class MediaDeck: ObservableObject {
         let attributes: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            kCVPixelBufferMetalCompatibilityKey: true
         ]
         let result = CVPixelBufferCreate(kCFAllocatorDefault, image.width, image.height,
                                          kCVPixelFormatType_32BGRA, attributes as CFDictionary, &pixelBuffer)

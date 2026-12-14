@@ -14,12 +14,24 @@
 #define PROMAP_HAS_NDI_SDK_HEADERS 0
 #endif
 
+// The NDI SDK may read source strings after recv_create_v3 returns. Keep
+// copies with the opaque handles instead of relying on caller-owned buffers.
+typedef struct {
+    void *instance;
+    char *sourceName;
+    char *sourceURL;
+} ProMapNDIReceiverHandle;
+
+typedef struct {
+    void *instance;
+    char *extraIPs;
+} ProMapNDIFinderHandle;
+
 #if PROMAP_HAS_NDI_SDK_HEADERS
 
 typedef struct {
     int32_t frameType;
     NDIlib_video_frame_v2_t video;
-    NDIlib_audio_frame_v3_t audio;
 } ProMapNDIFrameStorage;
 
 static void *gNDILibrary = NULL;
@@ -27,6 +39,8 @@ static const NDIlib_v5 *gNDI = NULL;
 static int32_t gInitializationStatus = 0;
 static ProMapNDISource *gCopiedSources = NULL;
 static uint32_t gCopiedSourceCount = 0;
+typedef int (*ProMapNDIReceiverConnectionCountFunction)(NDIlib_recv_instance_t receiver);
+static ProMapNDIReceiverConnectionCountFunction gReceiverConnectionCount = NULL;
 
 static bool ProMapNDILoadLibrary(void) {
     if (gNDI) return true;
@@ -34,8 +48,13 @@ static bool ProMapNDILoadLibrary(void) {
 
     static const char *paths[] = {
         "/usr/local/lib/libndi.dylib",
+        "/usr/local/lib/libndi.7.dylib",
         "/usr/local/lib/libndi.6.dylib",
         "/usr/local/lib/libndi.5.dylib",
+        "/opt/homebrew/lib/libndi.dylib",
+        "/opt/homebrew/lib/libndi.7.dylib",
+        "/opt/homebrew/lib/libndi.6.dylib",
+        "/opt/homebrew/lib/libndi.5.dylib",
         "/Library/NDI SDK for Apple/lib/macOS/libndi.dylib"
     };
     for (size_t index = 0; index < sizeof(paths) / sizeof(paths[0]); ++index) {
@@ -47,6 +66,7 @@ static bool ProMapNDILoadLibrary(void) {
         gInitializationStatus = -1;
         return false;
     }
+    gReceiverConnectionCount = (ProMapNDIReceiverConnectionCountFunction)dlsym(gNDILibrary, "NDIlib_recv_get_no_connections");
 
     typedef const NDIlib_v5 *(*NDILoadFunction)(void);
     NDILoadFunction loadFunction = (NDILoadFunction)dlsym(gNDILibrary, "NDIlib_v5_load");
@@ -82,34 +102,62 @@ const char *ProMapNDIStatusMessage(int32_t status) {
 }
 
 void *ProMapNDIFindCreate(void) {
-    return ProMapNDIFindCreateWithExtraIPs(NULL);
+    if (!ProMapNDILoadLibrary() || !gNDI->NDIlib_find_create_v2) return NULL;
+    NDIlib_find_instance_t instance = gNDI->NDIlib_find_create_v2(NULL);
+    if (!instance) return NULL;
+    ProMapNDIFinderHandle *handle = calloc(1, sizeof(*handle));
+    if (!handle) {
+        if (gNDI->NDIlib_find_destroy) gNDI->NDIlib_find_destroy(instance);
+        return NULL;
+    }
+    handle->instance = instance;
+    return handle;
 }
 
 void *ProMapNDIFindCreateWithExtraIPs(const char *extraIPs) {
     if (!ProMapNDILoadLibrary() || !gNDI->NDIlib_find_create_v2) return NULL;
+    ProMapNDIFinderHandle *handle = calloc(1, sizeof(*handle));
+    if (!handle) return NULL;
+    handle->extraIPs = strdup(extraIPs ? extraIPs : "");
+    if (!handle->extraIPs) {
+        free(handle);
+        return NULL;
+    }
     NDIlib_find_create_t settings = {0};
-    settings.p_extra_ips = extraIPs;
-    return gNDI->NDIlib_find_create_v2(&settings);
+    settings.p_extra_ips = handle->extraIPs;
+    handle->instance = gNDI->NDIlib_find_create_v2(&settings);
+    if (!handle->instance) {
+        free(handle->extraIPs);
+        free(handle);
+        return NULL;
+    }
+    return handle;
 }
 
 void ProMapNDIFindDestroy(void *finder) {
-    if (finder && gNDI && gNDI->NDIlib_find_destroy) {
-        gNDI->NDIlib_find_destroy((NDIlib_find_instance_t)finder);
+    ProMapNDIFinderHandle *handle = finder;
+    if (!handle) return;
+    if (handle->instance && gNDI && gNDI->NDIlib_find_destroy) {
+        gNDI->NDIlib_find_destroy((NDIlib_find_instance_t)handle->instance);
     }
+    free(handle->extraIPs);
+    free(handle);
 }
 
 bool ProMapNDIFindWaitForSources(void *finder, uint32_t timeoutMilliseconds) {
-    return finder && gNDI && gNDI->NDIlib_find_wait_for_sources
-        ? gNDI->NDIlib_find_wait_for_sources((NDIlib_find_instance_t)finder, timeoutMilliseconds)
+    ProMapNDIFinderHandle *handle = finder;
+    return handle && handle->instance && gNDI && gNDI->NDIlib_find_wait_for_sources
+        ? gNDI->NDIlib_find_wait_for_sources((NDIlib_find_instance_t)handle->instance, timeoutMilliseconds)
         : false;
 }
 
 int32_t ProMapNDIFindCopySources(void *finder) {
     ProMapNDIFreeCopiedSources();
-    if (!finder || !gNDI || !gNDI->NDIlib_find_get_current_sources) return 0;
+    ProMapNDIFinderHandle *handle = finder;
+    if (!handle || !handle->instance || !gNDI || !gNDI->NDIlib_find_get_current_sources) return 0;
 
     uint32_t sourceCount = 0;
-    const NDIlib_source_t *sources = gNDI->NDIlib_find_get_current_sources((NDIlib_find_instance_t)finder, &sourceCount);
+    const NDIlib_source_t *sources = gNDI->NDIlib_find_get_current_sources((NDIlib_find_instance_t)handle->instance, &sourceCount);
     if (!sources || sourceCount == 0) return 0;
 
     ProMapNDISource *copied = calloc(sourceCount, sizeof(ProMapNDISource));
@@ -154,28 +202,45 @@ void ProMapNDIFreeCopiedSources(void) {
 
 void *ProMapNDIReceiverCreate(const char *name, const char *url, int32_t bandwidth) {
     if (!name || !gNDI || !gNDI->NDIlib_recv_create_v3) return NULL;
+    ProMapNDIReceiverHandle *handle = calloc(1, sizeof(*handle));
+    if (!handle) return NULL;
+    handle->sourceName = strdup(name);
+    handle->sourceURL = url ? strdup(url) : NULL;
+    if (!handle->sourceName || (url && !handle->sourceURL)) {
+        free(handle->sourceName);
+        free(handle->sourceURL);
+        free(handle);
+        return NULL;
+    }
     NDIlib_recv_create_v3_t settings = {0};
-    settings.source_to_connect_to.p_ndi_name = name;
-    settings.source_to_connect_to.p_url_address = url;
+    settings.source_to_connect_to.p_ndi_name = handle->sourceName;
+    settings.source_to_connect_to.p_url_address = handle->sourceURL;
     settings.color_format = NDIlib_recv_color_format_BGRX_BGRA;
     settings.bandwidth = bandwidth == 0 ? NDIlib_recv_bandwidth_lowest : NDIlib_recv_bandwidth_highest;
     settings.allow_video_fields = false;
     settings.p_ndi_name = "ProMap NDI Input";
-    return gNDI->NDIlib_recv_create_v3(&settings);
+    handle->instance = gNDI->NDIlib_recv_create_v3(&settings);
+    if (!handle->instance) {
+        free(handle->sourceName);
+        free(handle->sourceURL);
+        free(handle);
+        return NULL;
+    }
+    return handle;
 }
 
-int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoOutput, ProMapNDIAudioFrame *audioOutput, void **frameHandle, uint32_t timeoutMilliseconds) {
+int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoOutput, void **frameHandle, uint32_t timeoutMilliseconds) {
     if (frameHandle) *frameHandle = NULL;
-    if (!receiver || !videoOutput || !audioOutput || !frameHandle || !gNDI || !gNDI->NDIlib_recv_capture_v3) return -1;
+    ProMapNDIReceiverHandle *receiverHandle = receiver;
+    if (!receiverHandle || !receiverHandle->instance || !videoOutput || !frameHandle || !gNDI || !gNDI->NDIlib_recv_capture_v3) return -1;
     memset(videoOutput, 0, sizeof(*videoOutput));
-    memset(audioOutput, 0, sizeof(*audioOutput));
 
     ProMapNDIFrameStorage *storage = calloc(1, sizeof(ProMapNDIFrameStorage));
     if (!storage) return -1;
     NDIlib_frame_type_e result = gNDI->NDIlib_recv_capture_v3(
-        (NDIlib_recv_instance_t)receiver,
+        (NDIlib_recv_instance_t)receiverHandle->instance,
         &storage->video,
-        &storage->audio,
+        NULL,
         NULL,
         timeoutMilliseconds
     );
@@ -190,15 +255,6 @@ int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoOutpu
         videoOutput->fourCC = (uint32_t)storage->video.FourCC;
         videoOutput->data = storage->video.p_data;
         videoOutput->hasAlpha = storage->video.FourCC == NDIlib_FourCC_type_BGRA;
-    } else if (result == NDIlib_frame_type_audio) {
-        storage->frameType = (int32_t)result;
-        audioOutput->sampleRate = storage->audio.sample_rate;
-        audioOutput->channelCount = storage->audio.no_channels;
-        audioOutput->sampleCount = storage->audio.no_samples;
-        audioOutput->channelStride = storage->audio.channel_stride_in_bytes;
-        audioOutput->fourCC = (uint32_t)storage->audio.FourCC;
-        audioOutput->data = storage->audio.p_data;
-        audioOutput->isFloatPlanar = storage->audio.FourCC == NDIlib_FourCC_type_FLTP;
     } else {
         free(storage);
         return (int32_t)result;
@@ -210,20 +266,30 @@ int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoOutpu
 void ProMapNDIReceiverFreeFrame(void *receiver, void *frameHandle) {
     ProMapNDIFrameStorage *storage = frameHandle;
     if (!storage) return;
-    if (receiver && gNDI) {
+    ProMapNDIReceiverHandle *receiverHandle = receiver;
+    if (receiverHandle && receiverHandle->instance && gNDI) {
         if (storage->frameType == NDIlib_frame_type_video && gNDI->NDIlib_recv_free_video_v2) {
-            gNDI->NDIlib_recv_free_video_v2((NDIlib_recv_instance_t)receiver, &storage->video);
-        } else if (storage->frameType == NDIlib_frame_type_audio && gNDI->NDIlib_recv_free_audio_v3) {
-            gNDI->NDIlib_recv_free_audio_v3((NDIlib_recv_instance_t)receiver, &storage->audio);
+            gNDI->NDIlib_recv_free_video_v2((NDIlib_recv_instance_t)receiverHandle->instance, &storage->video);
         }
     }
     free(storage);
 }
 
 void ProMapNDIReceiverDestroy(void *receiver) {
-    if (receiver && gNDI && gNDI->NDIlib_recv_destroy) {
-        gNDI->NDIlib_recv_destroy((NDIlib_recv_instance_t)receiver);
+    ProMapNDIReceiverHandle *handle = receiver;
+    if (!handle) return;
+    if (handle->instance && gNDI && gNDI->NDIlib_recv_destroy) {
+        gNDI->NDIlib_recv_destroy((NDIlib_recv_instance_t)handle->instance);
     }
+    free(handle->sourceName);
+    free(handle->sourceURL);
+    free(handle);
+}
+
+int32_t ProMapNDIReceiverConnectionCount(void *receiver) {
+    ProMapNDIReceiverHandle *handle = receiver;
+    if (!handle || !handle->instance || !gReceiverConnectionCount) return -1;
+    return gReceiverConnectionCount((NDIlib_recv_instance_t)handle->instance);
 }
 
 bool ProMapNDISendAvailable(void) {
@@ -279,8 +345,9 @@ typedef struct {
 } ProMapNDIRuntimeSource;
 
 typedef struct {
-    const char *groups;
+    /* NDIlib_find_create_t ABI order: show_local_sources, p_groups, p_extra_ips. */
     bool showLocalSources;
+    const char *groups;
     const char *extraIPs;
 } ProMapNDIRuntimeFindSettings;
 
@@ -300,18 +367,6 @@ typedef struct {
 } ProMapNDIRuntimeVideoFrame;
 
 typedef struct {
-    int32_t sampleRate;
-    int32_t channelCount;
-    int32_t sampleCount;
-    int64_t timecode;
-    int32_t fourCC;
-    uint8_t *data;
-    int32_t channelStride;
-    const char *metadata;
-    int64_t timestamp;
-} ProMapNDIRuntimeAudioFrame;
-
-typedef struct {
     ProMapNDIRuntimeSource source;
     int32_t colorFormat;
     int32_t bandwidth;
@@ -327,13 +382,30 @@ typedef struct {
 } ProMapNDIRuntimeSendSettings;
 
 _Static_assert(sizeof(ProMapNDIRuntimeSource) == 16, "Unexpected NDI source ABI");
+_Static_assert(offsetof(ProMapNDIRuntimeSource, name) == 0, "Unexpected NDI source name offset");
+_Static_assert(offsetof(ProMapNDIRuntimeSource, url) == 8, "Unexpected NDI source URL offset");
 _Static_assert(sizeof(ProMapNDIRuntimeFindSettings) == 24, "Unexpected NDI find settings ABI");
+_Static_assert(offsetof(ProMapNDIRuntimeFindSettings, showLocalSources) == 0, "Unexpected NDI find source flag offset");
+_Static_assert(offsetof(ProMapNDIRuntimeFindSettings, groups) == 8, "Unexpected NDI find groups offset");
+_Static_assert(offsetof(ProMapNDIRuntimeFindSettings, extraIPs) == 16, "Unexpected NDI find extra IPs offset");
 _Static_assert(sizeof(ProMapNDIRuntimeReceiverSettings) == 40, "Unexpected NDI receiver settings ABI");
+_Static_assert(offsetof(ProMapNDIRuntimeReceiverSettings, colorFormat) == 16, "Unexpected NDI receiver color offset");
+_Static_assert(offsetof(ProMapNDIRuntimeReceiverSettings, bandwidth) == 20, "Unexpected NDI receiver bandwidth offset");
+_Static_assert(offsetof(ProMapNDIRuntimeReceiverSettings, allowVideoFields) == 24, "Unexpected NDI receiver field flag offset");
+_Static_assert(offsetof(ProMapNDIRuntimeReceiverSettings, receiverName) == 32, "Unexpected NDI receiver name offset");
 _Static_assert(sizeof(ProMapNDIRuntimeVideoFrame) == 72, "Unexpected NDI video frame ABI");
+_Static_assert(offsetof(ProMapNDIRuntimeVideoFrame, frameRateNumerator) == 12, "Unexpected NDI video FPS numerator offset");
+_Static_assert(offsetof(ProMapNDIRuntimeVideoFrame, frameRateDenominator) == 16, "Unexpected NDI video FPS denominator offset");
+_Static_assert(offsetof(ProMapNDIRuntimeVideoFrame, frameFormat) == 24, "Unexpected NDI video format offset");
+_Static_assert(offsetof(ProMapNDIRuntimeVideoFrame, timecode) == 32, "Unexpected NDI video timecode offset");
 _Static_assert(offsetof(ProMapNDIRuntimeVideoFrame, data) == 40, "Unexpected NDI video frame data offset");
-_Static_assert(sizeof(ProMapNDIRuntimeAudioFrame) == 64, "Unexpected NDI audio frame ABI");
-_Static_assert(offsetof(ProMapNDIRuntimeAudioFrame, data) == 32, "Unexpected NDI audio frame data offset");
+_Static_assert(offsetof(ProMapNDIRuntimeVideoFrame, stride) == 48, "Unexpected NDI video stride offset");
+_Static_assert(offsetof(ProMapNDIRuntimeVideoFrame, metadata) == 56, "Unexpected NDI video metadata offset");
+_Static_assert(offsetof(ProMapNDIRuntimeVideoFrame, timestamp) == 64, "Unexpected NDI video timestamp offset");
 _Static_assert(sizeof(ProMapNDIRuntimeSendSettings) == 24, "Unexpected NDI sender settings ABI");
+_Static_assert(offsetof(ProMapNDIRuntimeSendSettings, groups) == 8, "Unexpected NDI sender groups offset");
+_Static_assert(offsetof(ProMapNDIRuntimeSendSettings, clockVideo) == 16, "Unexpected NDI sender video clock offset");
+_Static_assert(offsetof(ProMapNDIRuntimeSendSettings, clockAudio) == 17, "Unexpected NDI sender audio clock offset");
 
 typedef bool (*ProMapNDIInitializeFunction)(void);
 typedef void *(*ProMapNDIFindCreateFunction)(const void *settings);
@@ -343,8 +415,8 @@ typedef const ProMapNDIRuntimeSource *(*ProMapNDIFindSourcesFunction)(void *find
 typedef void *(*ProMapNDIReceiverCreateFunction)(const ProMapNDIRuntimeReceiverSettings *settings);
 typedef int32_t (*ProMapNDIReceiverCaptureFunction)(void *receiver, ProMapNDIRuntimeVideoFrame *video, void *audio, void *metadata, uint32_t timeoutMilliseconds);
 typedef void (*ProMapNDIReceiverFreeVideoFunction)(void *receiver, const ProMapNDIRuntimeVideoFrame *video);
-typedef void (*ProMapNDIReceiverFreeAudioFunction)(void *receiver, const ProMapNDIRuntimeAudioFrame *audio);
 typedef void (*ProMapNDIReceiverDestroyFunction)(void *receiver);
+typedef int32_t (*ProMapNDIReceiverConnectionCountFunction)(void *receiver);
 typedef void *(*ProMapNDISendCreateFunction)(const ProMapNDIRuntimeSendSettings *settings);
 typedef void (*ProMapNDISendVideoFunction)(void *sender, const ProMapNDIRuntimeVideoFrame *video);
 typedef void (*ProMapNDISendDestroyFunction)(void *sender);
@@ -358,8 +430,8 @@ typedef struct {
     ProMapNDIReceiverCreateFunction receiverCreate;
     ProMapNDIReceiverCaptureFunction receiverCapture;
     ProMapNDIReceiverFreeVideoFunction receiverFreeVideo;
-    ProMapNDIReceiverFreeAudioFunction receiverFreeAudio;
     ProMapNDIReceiverDestroyFunction receiverDestroy;
+    ProMapNDIReceiverConnectionCountFunction receiverConnectionCount;
     ProMapNDISendCreateFunction sendCreate;
     ProMapNDISendVideoFunction sendVideo;
     ProMapNDISendDestroyFunction sendDestroy;
@@ -368,7 +440,6 @@ typedef struct {
 typedef struct {
     int32_t frameType;
     ProMapNDIRuntimeVideoFrame video;
-    ProMapNDIRuntimeAudioFrame audio;
 } ProMapNDIFrameStorage;
 
 static void *gNDILibrary = NULL;
@@ -383,9 +454,11 @@ static bool ProMapNDILoadLibrary(void) {
 
     static const char *paths[] = {
         "/usr/local/lib/libndi.dylib",
+        "/usr/local/lib/libndi.7.dylib",
         "/usr/local/lib/libndi.6.dylib",
         "/usr/local/lib/libndi.5.dylib",
         "/opt/homebrew/lib/libndi.dylib",
+        "/opt/homebrew/lib/libndi.7.dylib",
         "/opt/homebrew/lib/libndi.6.dylib",
         "/opt/homebrew/lib/libndi.5.dylib",
         "/Library/NDI SDK for Apple/lib/macOS/libndi.dylib"
@@ -407,15 +480,15 @@ static bool ProMapNDILoadLibrary(void) {
     gNDI.receiverCreate = (ProMapNDIReceiverCreateFunction)dlsym(gNDILibrary, "NDIlib_recv_create_v3");
     gNDI.receiverCapture = (ProMapNDIReceiverCaptureFunction)dlsym(gNDILibrary, "NDIlib_recv_capture_v3");
     gNDI.receiverFreeVideo = (ProMapNDIReceiverFreeVideoFunction)dlsym(gNDILibrary, "NDIlib_recv_free_video_v2");
-    gNDI.receiverFreeAudio = (ProMapNDIReceiverFreeAudioFunction)dlsym(gNDILibrary, "NDIlib_recv_free_audio_v3");
     gNDI.receiverDestroy = (ProMapNDIReceiverDestroyFunction)dlsym(gNDILibrary, "NDIlib_recv_destroy");
+    gNDI.receiverConnectionCount = (ProMapNDIReceiverConnectionCountFunction)dlsym(gNDILibrary, "NDIlib_recv_get_no_connections");
     gNDI.sendCreate = (ProMapNDISendCreateFunction)dlsym(gNDILibrary, "NDIlib_send_create");
     gNDI.sendVideo = (ProMapNDISendVideoFunction)dlsym(gNDILibrary, "NDIlib_send_send_video_v2");
     gNDI.sendDestroy = (ProMapNDISendDestroyFunction)dlsym(gNDILibrary, "NDIlib_send_destroy");
 
     if (!gNDI.initialize || !gNDI.findCreate || !gNDI.findDestroy || !gNDI.findWait
         || !gNDI.findSources || !gNDI.receiverCreate || !gNDI.receiverCapture
-        || !gNDI.receiverFreeVideo || !gNDI.receiverFreeAudio || !gNDI.receiverDestroy) {
+        || !gNDI.receiverFreeVideo || !gNDI.receiverDestroy) {
         gInitializationStatus = -2;
         return false;
     }
@@ -445,31 +518,61 @@ const char *ProMapNDIStatusMessage(int32_t status) {
 }
 
 void *ProMapNDIFindCreate(void) {
-    return ProMapNDIFindCreateWithExtraIPs(NULL);
+    if (!ProMapNDILoadLibrary()) return NULL;
+    ProMapNDIFinderHandle *handle = calloc(1, sizeof(*handle));
+    if (!handle) return NULL;
+    handle->instance = gNDI.findCreate(NULL);
+    if (!handle->instance) {
+        free(handle);
+        return NULL;
+    }
+    return handle;
 }
 
 void *ProMapNDIFindCreateWithExtraIPs(const char *extraIPs) {
     if (!ProMapNDILoadLibrary()) return NULL;
-    ProMapNDIRuntimeFindSettings settings = {0};
-    settings.showLocalSources = true;
-    settings.extraIPs = extraIPs;
-    return gNDI.findCreate(&settings);
+    ProMapNDIFinderHandle *handle = calloc(1, sizeof(*handle));
+    if (!handle) return NULL;
+    handle->extraIPs = strdup(extraIPs ? extraIPs : "");
+    if (!handle->extraIPs) {
+        free(handle);
+        return NULL;
+    }
+    ProMapNDIRuntimeFindSettings settings = {
+        .showLocalSources = true,
+        .groups = NULL,
+        .extraIPs = handle->extraIPs
+    };
+    handle->instance = gNDI.findCreate(&settings);
+    if (!handle->instance) {
+        free(handle->extraIPs);
+        free(handle);
+        return NULL;
+    }
+    return handle;
 }
 
 void ProMapNDIFindDestroy(void *finder) {
-    if (finder && gNDI.findDestroy) gNDI.findDestroy(finder);
+    ProMapNDIFinderHandle *handle = finder;
+    if (!handle) return;
+    if (handle->instance && gNDI.findDestroy) gNDI.findDestroy(handle->instance);
+    free(handle->extraIPs);
+    free(handle);
 }
 
 bool ProMapNDIFindWaitForSources(void *finder, uint32_t timeoutMilliseconds) {
-    return finder && gNDI.findWait ? gNDI.findWait(finder, timeoutMilliseconds) : false;
+    ProMapNDIFinderHandle *handle = finder;
+    return handle && handle->instance && gNDI.findWait
+        ? gNDI.findWait(handle->instance, timeoutMilliseconds) : false;
 }
 
 int32_t ProMapNDIFindCopySources(void *finder) {
     ProMapNDIFreeCopiedSources();
-    if (!finder || !gNDI.findSources) return 0;
+    ProMapNDIFinderHandle *handle = finder;
+    if (!handle || !handle->instance || !gNDI.findSources) return 0;
 
     uint32_t sourceCount = 0;
-    const ProMapNDIRuntimeSource *sources = gNDI.findSources(finder, &sourceCount);
+    const ProMapNDIRuntimeSource *sources = gNDI.findSources(handle->instance, &sourceCount);
     if (!sources || sourceCount == 0) return 0;
 
     ProMapNDISource *copied = calloc(sourceCount, sizeof(ProMapNDISource));
@@ -512,25 +615,42 @@ void ProMapNDIFreeCopiedSources(void) {
 
 void *ProMapNDIReceiverCreate(const char *name, const char *url, int32_t bandwidth) {
     if (!name || !gNDI.receiverCreate) return NULL;
+    ProMapNDIReceiverHandle *handle = calloc(1, sizeof(*handle));
+    if (!handle) return NULL;
+    handle->sourceName = strdup(name);
+    handle->sourceURL = url ? strdup(url) : NULL;
+    if (!handle->sourceName || (url && !handle->sourceURL)) {
+        free(handle->sourceName);
+        free(handle->sourceURL);
+        free(handle);
+        return NULL;
+    }
     ProMapNDIRuntimeReceiverSettings settings = {0};
-    settings.source.name = name;
-    settings.source.url = url;
+    settings.source.name = handle->sourceName;
+    settings.source.url = handle->sourceURL;
     settings.colorFormat = 0; // BGRX without alpha, BGRA with alpha
     settings.bandwidth = bandwidth == 0 ? 0 : 100; // lowest or highest bandwidth
     settings.allowVideoFields = false;
     settings.receiverName = "ProMap NDI Input";
-    return gNDI.receiverCreate(&settings);
+    handle->instance = gNDI.receiverCreate(&settings);
+    if (!handle->instance) {
+        free(handle->sourceName);
+        free(handle->sourceURL);
+        free(handle);
+        return NULL;
+    }
+    return handle;
 }
 
-int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoOutput, ProMapNDIAudioFrame *audioOutput, void **frameHandle, uint32_t timeoutMilliseconds) {
+int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoOutput, void **frameHandle, uint32_t timeoutMilliseconds) {
     if (frameHandle) *frameHandle = NULL;
-    if (!receiver || !videoOutput || !audioOutput || !frameHandle || !gNDI.receiverCapture) return -1;
+    ProMapNDIReceiverHandle *receiverHandle = receiver;
+    if (!receiverHandle || !receiverHandle->instance || !videoOutput || !frameHandle || !gNDI.receiverCapture) return -1;
     memset(videoOutput, 0, sizeof(*videoOutput));
-    memset(audioOutput, 0, sizeof(*audioOutput));
 
     ProMapNDIFrameStorage *storage = calloc(1, sizeof(ProMapNDIFrameStorage));
     if (!storage) return -1;
-    int32_t result = gNDI.receiverCapture(receiver, &storage->video, &storage->audio, NULL, timeoutMilliseconds);
+    int32_t result = gNDI.receiverCapture(receiverHandle->instance, &storage->video, NULL, NULL, timeoutMilliseconds);
     if (result == 1) {
         storage->frameType = result;
         videoOutput->width = storage->video.width;
@@ -543,16 +663,6 @@ int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoOutpu
         uint32_t bgraForward = (uint32_t)'B' | ((uint32_t)'G' << 8) | ((uint32_t)'R' << 16) | ((uint32_t)'A' << 24);
         uint32_t bgraReverse = ((uint32_t)'B' << 24) | ((uint32_t)'G' << 16) | ((uint32_t)'R' << 8) | (uint32_t)'A';
         videoOutput->hasAlpha = videoOutput->fourCC == bgraForward || videoOutput->fourCC == bgraReverse;
-    } else if (result == 2) {
-        storage->frameType = result;
-        audioOutput->sampleRate = storage->audio.sampleRate;
-        audioOutput->channelCount = storage->audio.channelCount;
-        audioOutput->sampleCount = storage->audio.sampleCount;
-        audioOutput->channelStride = storage->audio.channelStride;
-        audioOutput->fourCC = (uint32_t)storage->audio.fourCC;
-        audioOutput->data = storage->audio.data;
-        uint32_t fltp = (uint32_t)'F' | ((uint32_t)'L' << 8) | ((uint32_t)'T' << 16) | ((uint32_t)'p' << 24);
-        audioOutput->isFloatPlanar = audioOutput->fourCC == fltp;
     } else {
         free(storage);
         return result;
@@ -564,15 +674,26 @@ int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoOutpu
 void ProMapNDIReceiverFreeFrame(void *receiver, void *frameHandle) {
     ProMapNDIFrameStorage *storage = frameHandle;
     if (!storage) return;
-    if (receiver) {
-        if (storage->frameType == 1 && gNDI.receiverFreeVideo) gNDI.receiverFreeVideo(receiver, &storage->video);
-        else if (storage->frameType == 2 && gNDI.receiverFreeAudio) gNDI.receiverFreeAudio(receiver, &storage->audio);
+    ProMapNDIReceiverHandle *receiverHandle = receiver;
+    if (receiverHandle && receiverHandle->instance) {
+        if (storage->frameType == 1 && gNDI.receiverFreeVideo) gNDI.receiverFreeVideo(receiverHandle->instance, &storage->video);
     }
     free(storage);
 }
 
 void ProMapNDIReceiverDestroy(void *receiver) {
-    if (receiver && gNDI.receiverDestroy) gNDI.receiverDestroy(receiver);
+    ProMapNDIReceiverHandle *handle = receiver;
+    if (!handle) return;
+    if (handle->instance && gNDI.receiverDestroy) gNDI.receiverDestroy(handle->instance);
+    free(handle->sourceName);
+    free(handle->sourceURL);
+    free(handle);
+}
+
+int32_t ProMapNDIReceiverConnectionCount(void *receiver) {
+    ProMapNDIReceiverHandle *handle = receiver;
+    if (!handle || !handle->instance || !gNDI.receiverConnectionCount) return -1;
+    return gNDI.receiverConnectionCount(handle->instance);
 }
 
 bool ProMapNDISendAvailable(void) {
@@ -632,9 +753,10 @@ void ProMapNDIFreeCopiedSources(void) {}
 void *ProMapNDIReceiverCreate(const char *name, const char *url, int32_t bandwidth) {
     (void)name; (void)url; (void)bandwidth; return NULL;
 }
-int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoFrame, ProMapNDIAudioFrame *audioFrame, void **frameHandle, uint32_t timeoutMilliseconds) {
-    (void)receiver; (void)videoFrame; (void)audioFrame; (void)frameHandle; (void)timeoutMilliseconds; return -1;
+int32_t ProMapNDIReceiverCapture(void *receiver, ProMapNDIVideoFrame *videoFrame, void **frameHandle, uint32_t timeoutMilliseconds) {
+    (void)receiver; (void)videoFrame; (void)frameHandle; (void)timeoutMilliseconds; return -1;
 }
+int32_t ProMapNDIReceiverConnectionCount(void *receiver) { (void)receiver; return -1; }
 void ProMapNDIReceiverFreeFrame(void *receiver, void *frameHandle) {
     (void)receiver; (void)frameHandle;
 }

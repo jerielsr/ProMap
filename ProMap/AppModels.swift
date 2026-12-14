@@ -15,6 +15,74 @@ struct MappingPoint: Codable, Equatable, Hashable {
     }
 }
 
+enum MappingHomography {
+    static func sourceToOutput(_ point: MappingPoint, corners: [MappingPoint]) -> MappingPoint {
+        guard let transform = sourceToOutputMatrix(corners: corners) else { return point }
+        return apply(transform, to: point) ?? point
+    }
+
+    static func outputToSource(_ point: MappingPoint, corners: [MappingPoint]) -> MappingPoint {
+        guard let transform = outputToSourceMatrix(corners: corners) else { return point }
+        return apply(transform, to: point) ?? point
+    }
+
+    static func outputToSourceMatrix(corners: [MappingPoint]) -> [Double]? {
+        guard let forward = sourceToOutputMatrix(corners: corners), forward.count == 9 else { return nil }
+        let a = forward[0], b = forward[1], c = forward[2]
+        let d = forward[3], e = forward[4], f = forward[5]
+        let g = forward[6], h = forward[7], i = forward[8]
+        let determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+        guard abs(determinant) > 1e-9 else { return nil }
+        return [
+            (e * i - f * h) / determinant, (c * h - b * i) / determinant, (b * f - c * e) / determinant,
+            (f * g - d * i) / determinant, (a * i - c * g) / determinant, (c * d - a * f) / determinant,
+            (d * h - e * g) / determinant, (b * g - a * h) / determinant, (a * e - b * d) / determinant
+        ]
+    }
+
+    private static func sourceToOutputMatrix(corners: [MappingPoint]) -> [Double]? {
+        guard corners.count == 4 else { return nil }
+        let source = [MappingPoint(0, 0), MappingPoint(1, 0), MappingPoint(1, 1), MappingPoint(0, 1)]
+        var matrix = [[Double]]()
+        var result = [Double]()
+        for index in 0..<4 {
+            let u = source[index].x, v = source[index].y
+            let x = corners[index].x, y = corners[index].y
+            matrix.append([u, v, 1, 0, 0, 0, -u * x, -v * x]); result.append(x)
+            matrix.append([0, 0, 0, u, v, 1, -u * y, -v * y]); result.append(y)
+        }
+        guard let values = solve(matrix, result) else { return nil }
+        return [values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7], 1]
+    }
+
+    private static func apply(_ transform: [Double], to point: MappingPoint) -> MappingPoint? {
+        guard transform.count == 9 else { return nil }
+        let denominator = transform[6] * point.x + transform[7] * point.y + transform[8]
+        guard denominator.isFinite, abs(denominator) > 1e-9 else { return nil }
+        let x = (transform[0] * point.x + transform[1] * point.y + transform[2]) / denominator
+        let y = (transform[3] * point.x + transform[4] * point.y + transform[5]) / denominator
+        guard x.isFinite, y.isFinite else { return nil }
+        return MappingPoint(x, y)
+    }
+
+    private static func solve(_ matrix: [[Double]], _ vector: [Double]) -> [Double]? {
+        guard matrix.count == vector.count else { return nil }
+        var values = matrix.enumerated().map { $0.element + [vector[$0.offset]] }
+        for column in 0..<vector.count {
+            guard let pivot = (column..<vector.count).max(by: { abs(values[$0][column]) < abs(values[$1][column]) }),
+                  abs(values[pivot][column]) > 1e-10 else { return nil }
+            values.swapAt(column, pivot)
+            let scale = values[column][column]
+            for index in column...vector.count { values[column][index] /= scale }
+            for row in 0..<vector.count where row != column {
+                let factor = values[row][column]
+                for index in column...vector.count { values[row][index] -= factor * values[column][index] }
+            }
+        }
+        return values.map { $0[vector.count] }
+    }
+}
+
 enum MediaKind: String, Codable, CaseIterable, Identifiable {
     case video
     case image
@@ -32,7 +100,6 @@ struct MediaAsset: Codable, Identifiable, Equatable {
     var ndiURL: String = ""
     var triggerToken: String = UUID().uuidString.lowercased()
     var loops: Bool = true
-    var audioEnabled: Bool = false
 }
 
 enum MaskRole: String, Codable, CaseIterable, Identifiable {
@@ -338,6 +405,9 @@ enum CueEndBehavior: String, Codable, CaseIterable, Identifiable {
 
 struct ProMapSettings: Codable, Equatable {
     var outputFrameRate: Int = 30
+    var previewFrameRate: Int = 12
+    var outputRenderScale: Double = 0.75
+    var previewRenderScale: Double = 0.5
     var defaultTransitionDuration: Double = 0.5
     var calibrationOutlineBrightness: Double = 0.85
     var calibrationOutlineThickness: Double = 0.008
@@ -345,11 +415,10 @@ struct ProMapSettings: Codable, Equatable {
     var autoReconnectDisplays: Bool = false
     var operatorMode: Bool = false
     var mappingLocked: Bool = false
-    var autosaveSeconds: Int = 30
+    var autosaveSeconds: Int = 600
     var ndiEnabled: Bool = false
     var ndiBandwidth: String = "Highest quality"
     var ndiExtraIPs: String = ""
-    var ndiAudioEnabled: Bool = false
     var ndiFallback: NDIFallback = .holdLastFrame
     var ndiFallbackMediaID: UUID?
     var httpEnabled: Bool = false
@@ -360,15 +429,19 @@ struct ProMapSettings: Codable, Equatable {
 
 extension ProMapSettings {
     private enum CodingKeys: String, CodingKey {
-        case outputFrameRate, defaultTransitionDuration, calibrationOutlineBrightness, calibrationOutlineThickness
+        case outputFrameRate, previewFrameRate, outputRenderScale, previewRenderScale
+        case defaultTransitionDuration, calibrationOutlineBrightness, calibrationOutlineThickness
         case blackoutOnLaunch, autoReconnectDisplays, operatorMode
         case mappingLocked, autosaveSeconds, ndiEnabled, ndiBandwidth, ndiExtraIPs
-        case ndiAudioEnabled, ndiFallback, ndiFallbackMediaID, httpEnabled, httpPort, httpBindAddress, httpToken
+        case ndiFallback, ndiFallbackMediaID, httpEnabled, httpPort, httpBindAddress, httpToken
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         outputFrameRate = try values.decodeIfPresent(Int.self, forKey: .outputFrameRate) ?? 30
+        previewFrameRate = try values.decodeIfPresent(Int.self, forKey: .previewFrameRate) ?? 12
+        outputRenderScale = try values.decodeIfPresent(Double.self, forKey: .outputRenderScale) ?? 0.75
+        previewRenderScale = try values.decodeIfPresent(Double.self, forKey: .previewRenderScale) ?? 0.5
         defaultTransitionDuration = try values.decodeIfPresent(Double.self, forKey: .defaultTransitionDuration) ?? 0.5
         calibrationOutlineBrightness = try values.decodeIfPresent(Double.self, forKey: .calibrationOutlineBrightness) ?? 0.85
         calibrationOutlineThickness = try values.decodeIfPresent(Double.self, forKey: .calibrationOutlineThickness) ?? 0.008
@@ -376,11 +449,10 @@ extension ProMapSettings {
         autoReconnectDisplays = try values.decodeIfPresent(Bool.self, forKey: .autoReconnectDisplays) ?? false
         operatorMode = try values.decodeIfPresent(Bool.self, forKey: .operatorMode) ?? false
         mappingLocked = try values.decodeIfPresent(Bool.self, forKey: .mappingLocked) ?? false
-        autosaveSeconds = try values.decodeIfPresent(Int.self, forKey: .autosaveSeconds) ?? 30
+        autosaveSeconds = try values.decodeIfPresent(Int.self, forKey: .autosaveSeconds) ?? 600
         ndiEnabled = try values.decodeIfPresent(Bool.self, forKey: .ndiEnabled) ?? false
         ndiBandwidth = try values.decodeIfPresent(String.self, forKey: .ndiBandwidth) ?? "Highest quality"
         ndiExtraIPs = try values.decodeIfPresent(String.self, forKey: .ndiExtraIPs) ?? ""
-        ndiAudioEnabled = try values.decodeIfPresent(Bool.self, forKey: .ndiAudioEnabled) ?? false
         ndiFallback = try values.decodeIfPresent(NDIFallback.self, forKey: .ndiFallback) ?? .holdLastFrame
         ndiFallbackMediaID = try values.decodeIfPresent(UUID.self, forKey: .ndiFallbackMediaID)
         httpEnabled = try values.decodeIfPresent(Bool.self, forKey: .httpEnabled) ?? false
@@ -446,7 +518,11 @@ struct ProjectDocument: Codable, Equatable {
             }
             return value
         }
-        settings.outputFrameRate = settings.outputFrameRate == 60 ? 60 : 30
+        if ![15, 24, 30, 60].contains(settings.outputFrameRate) { settings.outputFrameRate = 30 }
+        if ![6, 10, 12, 15, 20, 30].contains(settings.previewFrameRate) { settings.previewFrameRate = 12 }
+        settings.outputRenderScale = min(max(settings.outputRenderScale.isFinite ? settings.outputRenderScale : 0.75, 0.5), 1)
+        settings.previewRenderScale = min(max(settings.previewRenderScale.isFinite ? settings.previewRenderScale : 0.5, 0.25), 1)
+        settings.autosaveSeconds = min(max(settings.autosaveSeconds, 600), 7_200)
         settings.defaultTransitionDuration = min(max(settings.defaultTransitionDuration.isFinite ? settings.defaultTransitionDuration : 0.5, 0), 10)
         settings.calibrationOutlineBrightness = min(max(settings.calibrationOutlineBrightness.isFinite ? settings.calibrationOutlineBrightness : 0.85, 0), 1)
         settings.calibrationOutlineThickness = min(max(settings.calibrationOutlineThickness.isFinite ? settings.calibrationOutlineThickness : 0.008, 0.001), 0.05)

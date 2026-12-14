@@ -15,7 +15,10 @@ struct PhysicalDisplay: Identifiable, Equatable {
 @MainActor
 final class ProjectStore: ObservableObject {
     @Published var document = ProjectDocument() {
-        didSet { scheduleAutosave() }
+        didSet {
+            if oldValue != document { recordDocumentChange(from: oldValue) }
+            scheduleAutosave()
+        }
     }
     @Published var selectedSurfaceID: UUID?
     @Published var selectedOutputID = ProjectionOutput.mainID
@@ -38,6 +41,8 @@ final class ProjectStore: ObservableObject {
     @Published var recoveryAvailable = false
     @Published var cueIndex: Int = -1
     @Published private(set) var physicalDisplays: [PhysicalDisplay] = []
+    @Published private(set) var canUndo = false
+    @Published private(set) var canRedo = false
 
     private var autosaveWork: DispatchWorkItem?
     private var transitionWork: DispatchWorkItem?
@@ -50,6 +55,10 @@ final class ProjectStore: ObservableObject {
     private var currentProjectURL: URL?
     private var displayObserver: NSObjectProtocol?
     private var calibrationFlashTimer: DispatchSourceTimer?
+    private var undoHistory: [ProjectDocument] = []
+    private var redoHistory: [ProjectDocument] = []
+    private var lastHistoryChange = Date.distantPast
+    private var isApplyingHistory = false
 
     init() {
         selectedSurfaceID = document.surfaces.first?.id
@@ -87,7 +96,7 @@ final class ProjectStore: ObservableObject {
         }
     }
 
-    private func refreshPhysicalDisplays() {
+    func refreshPhysicalDisplays() {
         physicalDisplays = NSScreen.screens.compactMap { screen in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             let displayID = CGDirectDisplayID(number.uint32Value)
@@ -120,7 +129,8 @@ final class ProjectStore: ObservableObject {
         for url in urls {
             let ext = url.pathExtension.lowercased()
             let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "tif", "tiff", "gif", "bmp"]
-            guard imageExtensions.contains(ext) || UTType(filenameExtension: ext)?.conforms(to: .movie) == true else {
+            let mediaType = UTType(filenameExtension: ext)
+            guard imageExtensions.contains(ext) || mediaType?.conforms(to: .movie) == true || mediaType?.conforms(to: .video) == true else {
                 statusMessage = "Skipped unsupported file: \(url.lastPathComponent)"
                 continue
             }
@@ -131,29 +141,58 @@ final class ProjectStore: ObservableObject {
         }
         guard !added.isEmpty else { return }
         document.media.append(contentsOf: added)
-        selectedMediaID = added.first?.id
-        statusMessage = "Imported \(added.count) media item\(added.count == 1 ? "" : "s")"
+        guard let first = added.first else { return }
+        selectedMediaID = first.id
+        if let surfaceID = assignmentSurfaceID {
+            selectedSurfaceID = surfaceID
+            updateSurface(surfaceID) { surface in
+                surface.sourceID = first.id
+                surface.isVisible = true
+            }
+            isBlackout = false
+            statusMessage = "Imported and showing \(first.name)"
+        } else {
+            statusMessage = "Imported \(added.count) media item\(added.count == 1 ? "" : "s")"
+        }
     }
 
-    func addNDISource(name: String, url: String = "") {
+    @discardableResult
+    func addNDISource(name: String, url: String = "") -> UUID? {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else { return }
+        guard !cleanName.isEmpty else { return nil }
+        if let existing = document.media.first(where: { $0.kind == .ndi && $0.path == cleanName }) {
+            if let index = document.media.firstIndex(where: { $0.id == existing.id }) {
+                document.media[index].ndiURL = url
+            }
+            selectedMediaID = existing.id
+            statusMessage = "Selected NDI source: \(cleanName)"
+            return existing.id
+        }
         let asset = MediaAsset(name: cleanName, kind: .ndi, path: cleanName, ndiURL: url)
         document.media.append(asset)
         selectedMediaID = asset.id
         statusMessage = "Added NDI source: \(cleanName)"
+        return asset.id
     }
 
     func selectMedia(_ id: UUID, assign: Bool = true) {
         selectedMediaID = id
-        guard assign, let surfaceID = selectedSurfaceID,
+        guard assign, let surfaceID = assignmentSurfaceID,
               let media = document.media.first(where: { $0.id == id }) else { return }
+        selectedSurfaceID = surfaceID
         updateSurface(surfaceID) { surface in
             surface.sourceID = media.id
             surface.isVisible = true
         }
         isBlackout = false
         statusMessage = "Showing \(media.name)"
+    }
+
+    private var assignmentSurfaceID: UUID? {
+        if let selectedSurfaceID, document.surfaces.contains(where: { $0.id == selectedSurfaceID }) {
+            return selectedSurfaceID
+        }
+        return surfacesForSelectedOutput.first?.id ?? document.surfaces.first?.id
     }
 
     func addSurface() {
@@ -184,6 +223,9 @@ final class ProjectStore: ObservableObject {
 
     func deleteSurface(_ id: UUID) {
         guard document.surfaces.count > 1 else { return }
+        if let surface = document.surfaces.first(where: { $0.id == id }) {
+            for mask in surface.masks { cancelMaskFade(mask.id) }
+        }
         document.surfaces.removeAll { $0.id == id }
         selectedSurfaceID = document.surfaces.first(where: { $0.outputID == selectedOutputID })?.id
     }
@@ -198,6 +240,7 @@ final class ProjectStore: ObservableObject {
 
     func updateSettings(_ update: (inout ProMapSettings) -> Void) {
         update(&document.settings)
+        document.settings.autosaveSeconds = min(max(document.settings.autosaveSeconds, 600), 7_200)
     }
 
     func updateOutput(_ id: UUID, _ update: (inout ProjectionOutput) -> Void) {
@@ -224,12 +267,97 @@ final class ProjectStore: ObservableObject {
     }
 
     func removeMask(surfaceID: UUID, maskID: UUID) {
+        cancelMaskFade(maskID)
         updateSurface(surfaceID) { $0.masks.removeAll { $0.id == maskID } }
+    }
+
+    func removeGlobalExclusion(_ maskID: UUID) {
+        cancelMaskFade(maskID)
+        document.globalExclusions.removeAll { $0.id == maskID }
+    }
+
+    func resetMask(surfaceID: UUID, maskID: UUID) {
+        updateMask(surfaceID: surfaceID, maskID: maskID) { mask in
+            let reset = MappingMask.rectangle(name: mask.name, role: mask.role)
+            mask.operation = reset.operation
+            mask.points = reset.points
+            mask.feather = reset.feather
+            mask.expansion = reset.expansion
+            mask.strength = reset.strength
+            mask.isInverted = reset.isInverted
+            mask.isEnabled = reset.isEnabled
+        }
+    }
+
+    func resetGlobalExclusion(_ maskID: UUID) {
+        guard let index = document.globalExclusions.firstIndex(where: { $0.id == maskID }) else { return }
+        let previous = document.globalExclusions[index]
+        var reset = MappingMask.rectangle(name: previous.name, role: .output)
+        reset.id = previous.id
+        reset.triggerToken = previous.triggerToken
+        document.globalExclusions[index] = reset
+    }
+
+    func insertMaskPoint(surfaceID: UUID, maskID: UUID, before index: Int, point: MappingPoint? = nil) {
+        updateMask(surfaceID: surfaceID, maskID: maskID) { mask in
+            guard mask.points.count < 16, !mask.points.isEmpty,
+                  index >= 0, index <= mask.points.count else { return }
+            let nextIndex = index == mask.points.count ? 0 : index
+            let previousIndex = (nextIndex + mask.points.count - 1) % mask.points.count
+            let previous = mask.points[previousIndex]
+            let next = mask.points[nextIndex]
+            let midpoint = MappingPoint((previous.x + next.x) / 2, (previous.y + next.y) / 2)
+            mask.points.insert((point ?? midpoint).clamped(), at: index)
+        }
+    }
+
+    func insertGlobalExclusionPoint(maskID: UUID, before index: Int, point: MappingPoint? = nil) {
+        guard let maskIndex = document.globalExclusions.firstIndex(where: { $0.id == maskID }) else { return }
+        var mask = document.globalExclusions[maskIndex]
+        guard mask.points.count < 16, !mask.points.isEmpty,
+              index >= 0, index <= mask.points.count else { return }
+        let nextIndex = index == mask.points.count ? 0 : index
+        let previousIndex = (nextIndex + mask.points.count - 1) % mask.points.count
+        let previous = mask.points[previousIndex]
+        let next = mask.points[nextIndex]
+        let midpoint = MappingPoint((previous.x + next.x) / 2, (previous.y + next.y) / 2)
+        mask.points.insert((point ?? midpoint).clamped(), at: index)
+        document.globalExclusions[maskIndex] = mask
+    }
+
+    func removeMaskPoint(surfaceID: UUID, maskID: UUID, index: Int) {
+        updateMask(surfaceID: surfaceID, maskID: maskID) { mask in
+            guard mask.points.count > 3, mask.points.indices.contains(index) else { return }
+            mask.points.remove(at: index)
+        }
+    }
+
+    func removeGlobalExclusionPoint(maskID: UUID, index: Int) {
+        guard let maskIndex = document.globalExclusions.firstIndex(where: { $0.id == maskID }) else { return }
+        guard document.globalExclusions[maskIndex].points.count > 3,
+              document.globalExclusions[maskIndex].points.indices.contains(index) else { return }
+        document.globalExclusions[maskIndex].points.remove(at: index)
     }
 
     func updateGlobalExclusion(_ id: UUID, _ update: (inout MappingMask) -> Void) {
         guard let index = document.globalExclusions.firstIndex(where: { $0.id == id }) else { return }
         update(&document.globalExclusions[index])
+    }
+
+    func moveMask(surfaceID: UUID, maskID: UUID, dx: Double, dy: Double) {
+        guard !document.settings.mappingLocked,
+              let surface = document.surfaces.first(where: { $0.id == surfaceID }),
+              !surface.isLocked else { return }
+        updateMask(surfaceID: surfaceID, maskID: maskID) { mask in
+            mask.points = Self.translatedPoints(mask.points, dx: dx, dy: dy, within: 0...1)
+        }
+    }
+
+    func moveGlobalExclusion(_ maskID: UUID, dx: Double, dy: Double) {
+        guard !document.settings.mappingLocked else { return }
+        updateGlobalExclusion(maskID) { mask in
+            mask.points = Self.translatedPoints(mask.points, dx: dx, dy: dy, within: 0...1)
+        }
     }
 
     func fadeMask(_ id: UUID, enabled: Bool, duration: Double) {
@@ -298,7 +426,7 @@ final class ProjectStore: ObservableObject {
     func moveSurface(_ id: UUID, dx: Double, dy: Double) {
         updateSurface(id) { surface in
             guard !surface.isLocked, !document.settings.mappingLocked else { return }
-            surface.corners = surface.corners.map { MappingPoint($0.x + dx, $0.y + dy).clamped(to: -0.25...1.25) }
+            surface.corners = Self.translatedPoints(surface.corners, dx: dx, dy: dy, within: -0.25...1.25)
         }
     }
 
@@ -348,19 +476,49 @@ final class ProjectStore: ObservableObject {
         }
     }
 
-    func addMask(to surfaceID: UUID, role: MaskRole) {
+    @discardableResult
+    func addMask(to surfaceID: UUID, role: MaskRole) -> UUID {
+        let id = UUID()
         updateSurface(surfaceID) { surface in
             let count = surface.masks.filter { $0.role == role }.count + 1
-            surface.masks.append(.rectangle(name: "\(role.title) \(count)", role: role))
+            var mask = MappingMask.rectangle(name: "\(role.title) \(count)", role: role)
+            mask.id = id
+            surface.masks.append(mask)
         }
+        return id
     }
 
-    func addGlobalExclusion() {
+    @discardableResult
+    func addGlobalExclusion() -> UUID {
         let count = document.globalExclusions.count + 1
         var mask = MappingMask.rectangle(name: "Exclusion \(count)", role: .output)
+        mask.id = UUID()
         mask.points = [MappingPoint(0.4, 0.35), MappingPoint(0.6, 0.35),
                        MappingPoint(0.6, 0.65), MappingPoint(0.4, 0.65)]
         document.globalExclusions.append(mask)
+        return mask.id
+    }
+
+    func undo() {
+        guard let previous = undoHistory.popLast() else { return }
+        redoHistory.append(document)
+        isApplyingHistory = true
+        document = previous
+        isApplyingHistory = false
+        lastHistoryChange = .distantPast
+        updateHistoryAvailability()
+        statusMessage = "Undid the last project change"
+    }
+
+    func redo() {
+        guard let next = redoHistory.popLast() else { return }
+        undoHistory.append(document)
+        isApplyingHistory = true
+        document = next
+        isApplyingHistory = false
+        lastHistoryChange = .distantPast
+        updateHistoryAvailability()
+        statusMessage = "Redid the last project change"
     }
 
     func addOutput(name: String, width: Int = 1920, height: Int = 1080) {
@@ -731,8 +889,43 @@ final class ProjectStore: ObservableObject {
             catch { self.statusMessage = "Autosave failed: \(error.localizedDescription)" }
         }
         autosaveWork = work
-        let delay = TimeInterval(min(max(document.settings.autosaveSeconds, 15), 300))
+        let delay = TimeInterval(min(max(document.settings.autosaveSeconds, 600), 7_200))
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func recordDocumentChange(from previous: ProjectDocument) {
+        guard !isApplyingHistory, !isLoading else { return }
+        let now = Date()
+        if now.timeIntervalSince(lastHistoryChange) > 0.45 {
+            undoHistory.append(previous)
+            if undoHistory.count > 80 { undoHistory.removeFirst(undoHistory.count - 80) }
+        }
+        lastHistoryChange = now
+        redoHistory.removeAll(keepingCapacity: true)
+        updateHistoryAvailability()
+    }
+
+    private func updateHistoryAvailability() {
+        canUndo = !undoHistory.isEmpty
+        canRedo = !redoHistory.isEmpty
+    }
+
+    private static func translatedPoints(_ points: [MappingPoint], dx: Double, dy: Double,
+                                         within range: ClosedRange<Double>) -> [MappingPoint] {
+        guard !points.isEmpty else { return points }
+        let minimumX = points.map(\.x).min() ?? 0
+        let maximumX = points.map(\.x).max() ?? 0
+        let minimumY = points.map(\.y).min() ?? 0
+        let maximumY = points.map(\.y).max() ?? 0
+        let offsetX = min(max(dx.isFinite ? dx : 0, range.lowerBound - minimumX), range.upperBound - maximumX)
+        let offsetY = min(max(dy.isFinite ? dy : 0, range.lowerBound - minimumY), range.upperBound - maximumY)
+        return points.map { MappingPoint($0.x + offsetX, $0.y + offsetY) }
+    }
+
+    private func cancelMaskFade(_ id: UUID) {
+        maskFadeGeneration[id, default: 0] += 1
+        maskFadeWork[id]?.cancel()
+        maskFadeWork[id] = nil
     }
 
     private func writeProject(to url: URL) throws {

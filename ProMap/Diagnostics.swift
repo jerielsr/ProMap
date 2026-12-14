@@ -18,6 +18,7 @@ final class RenderDiagnostics: ObservableObject {
     @Published private(set) var reportUpdatedAt: Date?
 
     private let lock = NSLock()
+    private let systemSamplingQueue = DispatchQueue(label: "org.promap.diagnostics.sampler", qos: .utility)
     private struct OutputMetrics {
         var lastReport = CACurrentMediaTime()
         var frameCount = 0
@@ -29,9 +30,26 @@ final class RenderDiagnostics: ObservableObject {
     }
     private var outputs: [UUID: OutputMetrics] = [:]
     private var gpuTimeSamples: [Double] = []
+    private var lastGPUTimeSampleTime: CFTimeInterval?
     private var previousCPUTime: Double?
     private var previousCPUSampleTime: Double?
     private var droppedFrameCount = 0
+    private var systemSampleTimer: DispatchSourceTimer?
+
+    func startSystemSampling() {
+        lock.lock()
+        guard systemSampleTimer == nil else {
+            lock.unlock()
+            return
+        }
+
+        let timer = DispatchSource.makeTimerSource(queue: systemSamplingQueue)
+        timer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in self?.sampleSystemAndOutputMetrics() }
+        systemSampleTimer = timer
+        lock.unlock()
+        timer.resume()
+    }
 
     func setGPU(_ name: String) {
         DispatchQueue.main.async { self.activeGPU = name }
@@ -44,8 +62,8 @@ final class RenderDiagnostics: ObservableObject {
         metrics.frameCount += 1
         metrics.totalSubmissionTime += submissionMilliseconds
         if submissionMilliseconds > 1000 / Double(max(targetFPS, 1)) { metrics.lateCount += 1 }
+
         let elapsed = now - metrics.lastReport
-        let didReport = elapsed >= 1
         if elapsed >= 1 {
             metrics.measuredFPS = Double(metrics.frameCount) / elapsed
             metrics.averageSubmissionMilliseconds = metrics.frameCount > 0
@@ -57,39 +75,14 @@ final class RenderDiagnostics: ObservableObject {
             metrics.lastReport = now
         }
         outputs[outputID] = metrics
-        guard didReport else { lock.unlock(); return }
-        let active = outputs.values.filter { now - $0.lastReport < 2.5 }
-        let fps = active.isEmpty ? 0 : active.map(\.measuredFPS).reduce(0, +) / Double(active.count)
-        let average = active.isEmpty ? 0 : active.map(\.averageSubmissionMilliseconds).reduce(0, +) / Double(active.count)
-        let late = active.map(\.lateSubmissions).reduce(0, +)
-        let gpuTiming = gpuTimeSamples.isEmpty ? nil : gpuTimeSamples.reduce(0, +) / Double(gpuTimeSamples.count)
-        gpuTimeSamples.removeAll(keepingCapacity: true)
-        let process = Self.processCPUTime()
-        let cpuDelta: Double?
-        if let process, let previousCPUTime, let previousCPUSampleTime, now > previousCPUSampleTime {
-            cpuDelta = max(0, (process - previousCPUTime) / (now - previousCPUSampleTime) * 100)
-        } else {
-            cpuDelta = nil
-        }
-        previousCPUTime = process
-        previousCPUSampleTime = now
-        let residentMemory = Self.residentMemory()
         lock.unlock()
-        DispatchQueue.main.async {
-            self.measuredFPS = fps
-            self.averageSubmissionMilliseconds = average
-            self.averageGPUTimingMilliseconds = gpuTiming
-            self.lateSubmissions = late
-            if let cpuDelta { self.processCPUPercent = cpuDelta }
-            if let residentMemory { self.residentMemoryBytes = residentMemory }
-            self.reportUpdatedAt = Date()
-        }
     }
 
     func recordGPUTime(milliseconds: Double) {
         guard milliseconds.isFinite, milliseconds > 0 else { return }
         lock.lock()
         gpuTimeSamples.append(milliseconds)
+        lastGPUTimeSampleTime = CACurrentMediaTime()
         if gpuTimeSamples.count > 120 { gpuTimeSamples.removeFirst(gpuTimeSamples.count - 120) }
         lock.unlock()
     }
@@ -97,9 +90,49 @@ final class RenderDiagnostics: ObservableObject {
     func recordDroppedFrame() {
         lock.lock()
         droppedFrameCount += 1
-        let total = droppedFrameCount
         lock.unlock()
-        DispatchQueue.main.async { self.droppedFrames = total }
+    }
+
+    private func sampleSystemAndOutputMetrics() {
+        let now = CACurrentMediaTime()
+        let processTime = Self.processCPUTime()
+        let residentMemory = Self.residentMemory()
+
+        lock.lock()
+        let cpuDelta: Double?
+        if let processTime, let previousCPUTime, let previousCPUSampleTime, now > previousCPUSampleTime {
+            cpuDelta = max(0, (processTime - previousCPUTime) / (now - previousCPUSampleTime) * 100)
+        } else {
+            cpuDelta = nil
+        }
+        previousCPUTime = processTime
+        previousCPUSampleTime = processTime == nil ? nil : now
+
+        let activeOutputs = outputs.values.filter { now - $0.lastReport < 2.5 }
+        let fps = activeOutputs.isEmpty
+            ? 0 : activeOutputs.map(\.measuredFPS).reduce(0, +) / Double(activeOutputs.count)
+        let submission = activeOutputs.isEmpty
+            ? 0 : activeOutputs.map(\.averageSubmissionMilliseconds).reduce(0, +) / Double(activeOutputs.count)
+        let late = activeOutputs.map(\.lateSubmissions).reduce(0, +)
+        let gpuTiming: Double?
+        if let lastGPUTimeSampleTime, now - lastGPUTimeSampleTime < 2.5, !gpuTimeSamples.isEmpty {
+            gpuTiming = gpuTimeSamples.reduce(0, +) / Double(gpuTimeSamples.count)
+        } else {
+            gpuTiming = nil
+        }
+        let dropped = droppedFrameCount
+        lock.unlock()
+
+        DispatchQueue.main.async {
+            self.measuredFPS = fps
+            self.averageSubmissionMilliseconds = submission
+            self.averageGPUTimingMilliseconds = gpuTiming
+            self.lateSubmissions = late
+            self.droppedFrames = dropped
+            self.processCPUPercent = cpuDelta
+            self.residentMemoryBytes = residentMemory
+            self.reportUpdatedAt = Date()
+        }
     }
 
     private static func processCPUTime() -> Double? {

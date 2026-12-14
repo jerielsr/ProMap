@@ -29,7 +29,7 @@
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<false/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>ProMap uses your local network to discover and receive NDI sources and to accept optional Companion or FreeShow HTTP commands.</string>
+	<string>ProMap uses your local network to discover NDI sources with Bonjour and receive NDI video feeds.</string>
 	<key>NSBonjourServices</key>
 	<array><string>_ndi._tcp</string></array>
 </dict>

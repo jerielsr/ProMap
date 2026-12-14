@@ -10,19 +10,35 @@ final class ProjectionWindowManager: ObservableObject {
     private let deck: MediaDeck
     private let ndi: NDIController
     private var windows: [UUID: NSWindow] = [:]
-    private var wasOpenBeforeDisconnect = Set<UUID>()
+    private var displayIDBeforeDisconnect: [UUID: String] = [:]
+    private var displayObserver: NSObjectProtocol?
+    private var displayChangeWork: DispatchWorkItem?
 
     init(project: ProjectStore, deck: MediaDeck, ndi: NDIController) {
         self.project = project
         self.deck = deck
         self.ndi = ndi
-        NotificationCenter.default.addObserver(self, selector: #selector(displayConfigurationChanged),
-                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        displayObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.scheduleDisplayConfigurationChanged() }
+        }
+    }
+
+    deinit {
+        if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
+        displayChangeWork?.cancel()
     }
 
     func openAssignedOutputs() {
+        openOutputs(Set(project.document.outputs.filter(\.isEnabled).map(\.id)))
+    }
+
+    private func openOutputs(_ outputIDs: Set<UUID>) {
         var opened = 0
-        for output in project.document.outputs where output.isEnabled {
+        for output in project.document.outputs where output.isEnabled && outputIDs.contains(output.id) {
             guard let displayID = output.displayID else { continue }
             guard let screen = project.physicalDisplays.first(where: { $0.id == displayID }),
                   let nativeScreen = NSScreen.screens.first(where: { candidate in
@@ -35,21 +51,30 @@ final class ProjectionWindowManager: ObservableObject {
                 continue
             }
             _ = screen
-            guard windows[output.id] == nil else { continue }
-            let root = OutputWindowRoot(project: project, deck: deck, ndi: ndi, outputID: output.id)
-            let window = NSWindow(contentRect: nativeScreen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.contentView = NSHostingView(rootView: root)
-            window.backgroundColor = NSColor.black
-            window.isOpaque = true
-            window.ignoresMouseEvents = true
-            window.isRestorable = false
-            window.hidesOnDeactivate = false
-            window.level = NSWindow.Level.screenSaver
-            window.collectionBehavior = NSWindow.CollectionBehavior.canJoinAllSpaces
-                .union(.fullScreenAuxiliary).union(.stationary).union(.ignoresCycle)
-            window.setFrame(nativeScreen.frame, display: true)
+            let window: NSWindow
+            if let existing = windows[output.id] {
+                window = existing
+                if window.contentView == nil {
+                    let root = OutputWindowRoot(project: project, deck: deck, ndi: ndi, outputID: output.id)
+                    window.contentView = NSHostingView(rootView: root)
+                }
+            } else {
+                let root = OutputWindowRoot(project: project, deck: deck, ndi: ndi, outputID: output.id)
+                window = NSWindow(contentRect: nativeScreen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                window.animationBehavior = .none
+                window.contentView = NSHostingView(rootView: root)
+                window.backgroundColor = NSColor.black
+                window.isOpaque = true
+                window.ignoresMouseEvents = true
+                window.isRestorable = false
+                window.hidesOnDeactivate = false
+                window.level = NSWindow.Level.screenSaver
+                window.collectionBehavior = NSWindow.CollectionBehavior.canJoinAllSpaces
+                    .union(.fullScreenAuxiliary).union(.stationary).union(.ignoresCycle)
+                windows[output.id] = window
+            }
+            window.setFrame(nativeScreen.frame, display: false)
             window.orderFrontRegardless()
-            windows[output.id] = window
             openOutputIDs.insert(output.id)
             opened += 1
         }
@@ -58,9 +83,13 @@ final class ProjectionWindowManager: ObservableObject {
     }
 
     func closeOutput(_ id: UUID) {
-        windows[id]?.orderOut(nil)
-        windows[id]?.close()
-        windows[id] = nil
+        displayIDBeforeDisconnect.removeValue(forKey: id)
+        if let window = windows.removeValue(forKey: id) {
+            window.animationBehavior = .none
+            window.orderOut(nil)
+            window.contentView = nil
+            window.close()
+        }
         openOutputIDs.remove(id)
         status = openOutputIDs.isEmpty ? "No projector windows open" : "\(openOutputIDs.count) projector window(s) active"
     }
@@ -69,15 +98,23 @@ final class ProjectionWindowManager: ObservableObject {
         for id in Array(windows.keys) { closeOutput(id) }
     }
 
-    @objc private func displayConfigurationChanged() {
+    private func scheduleDisplayConfigurationChanged() {
+        displayChangeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.displayConfigurationChanged() }
+        displayChangeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(180), execute: work)
+    }
+
+    private func displayConfigurationChanged() {
+        project.refreshPhysicalDisplays()
         let connected = Set(project.physicalDisplays.map(\.id))
         let assigned = Dictionary(uniqueKeysWithValues: project.document.outputs.map { ($0.id, $0.displayID) })
         for (outputID, window) in Array(windows) {
             guard let displayID = assigned[outputID] ?? nil, !connected.contains(displayID) else { continue }
-            wasOpenBeforeDisconnect.insert(outputID)
+            displayIDBeforeDisconnect[outputID] = displayID
+            window.animationBehavior = .none
             window.orderOut(nil)
-            window.close()
-            windows[outputID] = nil
+            window.contentView = nil
             openOutputIDs.remove(outputID)
             status = "Projector disconnected — output configuration retained"
         }
@@ -86,15 +123,15 @@ final class ProjectionWindowManager: ObservableObject {
                   let screen = screen(withID: displayID) else { continue }
             window.setFrame(screen.frame, display: true)
         }
+        let reconnected = displayIDBeforeDisconnect.filter { connected.contains($0.value) }
+        for outputID in reconnected.keys { displayIDBeforeDisconnect.removeValue(forKey: outputID) }
         if project.document.settings.autoReconnectDisplays {
-            let ready = wasOpenBeforeDisconnect.filter { id in
-                guard let displayID = assigned[id] ?? nil else { return false }
-                return connected.contains(displayID)
-            }
-            if !ready.isEmpty {
-                wasOpenBeforeDisconnect.subtract(ready)
-                openAssignedOutputs()
-            }
+            let safeToRestore = Set(reconnected.compactMap { outputID, originalDisplayID -> UUID? in
+                guard let output = project.document.outputs.first(where: { $0.id == outputID }),
+                      output.isEnabled, output.displayID == originalDisplayID else { return nil }
+                return outputID
+            })
+            if !safeToRestore.isEmpty { openOutputs(safeToRestore) }
         }
     }
 
@@ -109,7 +146,7 @@ final class ProjectionWindowManager: ObservableObject {
 }
 
 private struct OutputWindowRoot: View {
-    let project: ProjectStore
+    @ObservedObject var project: ProjectStore
     let deck: MediaDeck
     let ndi: NDIController
     let outputID: UUID
@@ -117,7 +154,8 @@ private struct OutputWindowRoot: View {
     var body: some View {
         ZStack {
             MetalOutputView(project: project, deck: deck, ndi: ndi, outputID: outputID,
-                            frameRate: project.document.settings.outputFrameRate, isPreview: false)
+                            frameRate: project.document.settings.outputFrameRate,
+                            renderScale: project.document.settings.outputRenderScale, isPreview: false)
             OutputCalibrationOverlay(project: project, outputID: outputID)
         }
         .background(Color.black)
