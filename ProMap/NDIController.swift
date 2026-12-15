@@ -101,6 +101,8 @@ final class NDIController: ObservableObject {
     private var currentName = ""
     private var currentURL = ""
     private var currentHighestBandwidth = true
+    private var currentPreviewHighestBandwidth = true
+    private var reconnectAfterNetworkAccess = false
     private var latestFrame: CVPixelBuffer?
     private var pixelBufferPool: CVPixelBufferPool?
     private var pixelBufferPoolDimensions: (width: Int32, height: Int32)?
@@ -151,18 +153,29 @@ final class NDIController: ObservableObject {
         browser.start(queue: localNetworkPermissionQueue)
     }
 
+    func requestLocalNetworkPermissionAndReconnect() {
+        reconnectAfterNetworkAccess = true
+        requestLocalNetworkPermission()
+    }
+
     private func updateLocalNetworkPermissionStatus(for state: NWBrowser.State) {
         switch state {
         case .setup:
             localNetworkPermissionStatus = .checking
         case .ready:
             localNetworkPermissionStatus = .allowed(serviceCount: localNetworkNDIServiceCount)
+            if reconnectAfterNetworkAccess {
+                reconnectAfterNetworkAccess = false
+                reconnectActiveReceivers()
+            }
         case .waiting(let error):
-            localNetworkPermissionStatus = Self.isLocalNetworkPermissionDenied(error)
-                ? .denied : .waiting(error.localizedDescription)
+            let denied = Self.isLocalNetworkPermissionDenied(error)
+            localNetworkPermissionStatus = denied ? .denied : .waiting(error.localizedDescription)
+            if denied { reconnectAfterNetworkAccess = false }
         case .failed(let error):
             localNetworkPermissionStatus = Self.isLocalNetworkPermissionDenied(error)
                 ? .denied : .failed(error.localizedDescription)
+            reconnectAfterNetworkAccess = false
         case .cancelled:
             break
         @unknown default:
@@ -179,11 +192,27 @@ final class NDIController: ObservableObject {
         return false
     }
 
+    private func reconnectActiveReceivers() {
+        if !currentName.isEmpty {
+            let name = currentName
+            let url = currentURL
+            let highestBandwidth = currentHighestBandwidth
+            currentName = ""
+            connect(name: name, url: url, highestBandwidth: highestBandwidth)
+        }
+        if let source = previewSource {
+            let highestBandwidth = currentPreviewHighestBandwidth
+            stopPreview()
+            preview(source, highestBandwidth: highestBandwidth)
+        }
+    }
+
     func configure(enabled: Bool, extraIPs: String = "") {
         guard enabled != isEnabled || extraIPs != configuredExtraIPs else { return }
         let wasEnabled = isEnabled
         isEnabled = enabled
         configuredExtraIPs = extraIPs
+        AppEventLog.shared.record("NDI", "Configuration changed: enabled=\(enabled), extra IPs configured=\(!extraIPs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)")
         guard enabled else {
             stop()
             status = "NDI is disabled"
@@ -193,6 +222,7 @@ final class NDIController: ObservableObject {
         guard initialization == 1 else {
             runtimeAvailable = false
             status = String(cString: ProMapNDIStatusMessage(initialization))
+            AppEventLog.shared.record("NDI", "Runtime initialization failed: \(status)")
             return
         }
         if wasEnabled {
@@ -220,39 +250,69 @@ final class NDIController: ObservableObject {
         hasAlpha = false
         status = "Connecting to \(name)…"
         receiverDiagnostics = "Creating receiver for \(name)"
+        AppEventLog.shared.record("NDI", "Starting program receiver for \(name); advertised URL present=\(!url.isEmpty); highest bandwidth=\(highestBandwidth)")
         frameLock.lock()
         latestFrame = nil
         lastFrameTime = .distantPast
         frameLock.unlock()
         receiverQueue.async { [weak self] in
-            guard let self else { return }
-            if let receiver = self.receiver {
-                ProMapNDIReceiverDestroy(receiver)
-                self.receiver = nil
+            self?.startReceiver(name: name, url: url, highestBandwidth: highestBandwidth,
+                                generation: generation, retryAttempt: 0)
+        }
+    }
+
+    private func startReceiver(name: String, url: String, highestBandwidth: Bool,
+                               generation: Int, retryAttempt: Int) {
+        guard isReceiverGenerationCurrent(generation) else { return }
+        if let receiver {
+            ProMapNDIReceiverDestroy(receiver)
+            self.receiver = nil
+        }
+
+        // NDI source URLs can change when a sender restarts. Alternate between
+        // the advertised URL and name-based discovery on retries so a stale
+        // address does not leave the receiver waiting forever.
+        let connectionURL = retryAttempt.isMultiple(of: 2) ? url : ""
+        let created: UnsafeMutableRawPointer? = name.withCString { namePointer in
+            guard !connectionURL.isEmpty else {
+                return ProMapNDIReceiverCreate(namePointer, nil, highestBandwidth ? 1 : 0)
             }
+            return connectionURL.withCString { urlPointer in
+                ProMapNDIReceiverCreate(namePointer, urlPointer, highestBandwidth ? 1 : 0)
+            }
+        }
+        guard let created else {
+            AppEventLog.shared.record("NDI", "Program receiver creation failed for \(name) using \(connectionURL.isEmpty ? "source name" : "advertised URL")")
+            scheduleReceiverRetry(name: name, url: url, highestBandwidth: highestBandwidth,
+                                  generation: generation, retryAttempt: retryAttempt + 1,
+                                  reason: "Receiver creation failed")
+            return
+        }
+
+        receiver = created
+        AppEventLog.shared.record("NDI", "Program receiver created for \(name) using \(connectionURL.isEmpty ? "source name" : "advertised URL"); waiting for video")
+        DispatchQueue.main.async {
             guard self.isReceiverGenerationCurrent(generation) else { return }
-            let created: UnsafeMutableRawPointer? = name.withCString { namePointer in
-                if url.isEmpty {
-                    return ProMapNDIReceiverCreate(namePointer, nil, highestBandwidth ? 1 : 0)
-                }
-                return url.withCString { urlPointer in
-                    ProMapNDIReceiverCreate(namePointer, urlPointer, highestBandwidth ? 1 : 0)
-                }
-            }
-            guard let created else {
-                DispatchQueue.main.async {
-                    guard self.isReceiverGenerationCurrent(generation) else { return }
-                    self.status = "NDI receiver could not be created"
-                    self.receiverDiagnostics = "Receiver creation failed for \(name)"
-                }
-                return
-            }
-            self.receiver = created
-            DispatchQueue.main.async {
-                guard self.isReceiverGenerationCurrent(generation) else { return }
-                self.receiverDiagnostics = "Receiver created for \(name); waiting for video"
-            }
-            self.captureLoop(receiver: created, generation: generation, sourceName: name)
+            self.receiverDiagnostics = "Receiver created for \(name); waiting for video"
+        }
+        captureLoop(receiver: created, generation: generation, sourceName: name,
+                    url: url, highestBandwidth: highestBandwidth, retryAttempt: retryAttempt)
+    }
+
+    private func scheduleReceiverRetry(name: String, url: String, highestBandwidth: Bool,
+                                       generation: Int, retryAttempt: Int, reason: String) {
+        guard isReceiverGenerationCurrent(generation) else { return }
+        let delay = min(pow(2.0, Double(min(max(retryAttempt - 1, 0), 5))), 30)
+        let delaySeconds = Int(delay)
+        AppEventLog.shared.record("NDI", "Program receiver retry \(retryAttempt) for \(name) in \(delaySeconds)s: \(reason)")
+        DispatchQueue.main.async {
+            guard self.isReceiverGenerationCurrent(generation) else { return }
+            self.status = "\(reason) · retrying in \(delaySeconds)s"
+            self.receiverDiagnostics = "\(reason) · attempt \(retryAttempt)"
+        }
+        receiverQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.startReceiver(name: name, url: url, highestBandwidth: highestBandwidth,
+                                generation: generation, retryAttempt: retryAttempt)
         }
     }
 
@@ -279,6 +339,7 @@ final class NDIController: ObservableObject {
             return
         }
 
+        currentPreviewHighestBandwidth = highestBandwidth
         let generation = advancePreviewGeneration()
         previewSource = source
         previewStatus = "Connecting to \(source.name)…"
@@ -286,35 +347,65 @@ final class NDIController: ObservableObject {
         previewImage = nil
         previewHasVideoFrame = false
         previewDiagnostics = "Creating preview receiver for \(source.name)"
+        AppEventLog.shared.record("NDI", "Starting thumbnail preview receiver for \(source.name); advertised URL present=\(!source.url.isEmpty); highest bandwidth=\(highestBandwidth)")
         previewQueue.async { [weak self] in
-            guard let self else { return }
-            if let receiver = self.previewReceiver {
-                ProMapNDIReceiverDestroy(receiver)
-                self.previewReceiver = nil
+            self?.startPreviewReceiver(source: source, highestBandwidth: highestBandwidth,
+                                       generation: generation, retryAttempt: 0)
+        }
+    }
+
+    private func startPreviewReceiver(source: NDISourceChoice, highestBandwidth: Bool,
+                                      generation: Int, retryAttempt: Int) {
+        guard isPreviewGenerationCurrent(generation) else { return }
+        if let receiver = previewReceiver {
+            ProMapNDIReceiverDestroy(receiver)
+            previewReceiver = nil
+        }
+
+        // A sender can advertise a different URL after restarting. Try its
+        // current URL first, then retry by source name through NDI discovery.
+        let connectionURL = retryAttempt.isMultiple(of: 2) ? source.url : ""
+        let created: UnsafeMutableRawPointer? = source.name.withCString { namePointer in
+            guard !connectionURL.isEmpty else {
+                return ProMapNDIReceiverCreate(namePointer, nil, highestBandwidth ? 1 : 0)
             }
+            return connectionURL.withCString { urlPointer in
+                ProMapNDIReceiverCreate(namePointer, urlPointer, highestBandwidth ? 1 : 0)
+            }
+        }
+        guard let created else {
+            AppEventLog.shared.record("NDI", "Thumbnail preview receiver creation failed for \(source.name) using \(connectionURL.isEmpty ? "source name" : "advertised URL")")
+            schedulePreviewRetry(source: source, highestBandwidth: highestBandwidth,
+                                 generation: generation, retryAttempt: retryAttempt + 1,
+                                 reason: "Preview receiver creation failed")
+            return
+        }
+
+        previewReceiver = created
+        AppEventLog.shared.record("NDI", "Thumbnail preview receiver created for \(source.name) using \(connectionURL.isEmpty ? "source name" : "advertised URL")")
+        DispatchQueue.main.async {
             guard self.isPreviewGenerationCurrent(generation) else { return }
-            let created: UnsafeMutableRawPointer? = source.name.withCString { namePointer in
-                if source.url.isEmpty {
-                    return ProMapNDIReceiverCreate(namePointer, nil, highestBandwidth ? 1 : 0)
-                }
-                return source.url.withCString { urlPointer in
-                    ProMapNDIReceiverCreate(namePointer, urlPointer, highestBandwidth ? 1 : 0)
-                }
-            }
-            guard let created else {
-                DispatchQueue.main.async {
-                    guard self.isPreviewGenerationCurrent(generation) else { return }
-                    self.previewStatus = "Could not create an NDI receiver for \(source.name)"
-                    self.previewDiagnostics = "Preview receiver creation failed for \(source.name)"
-                }
-                return
-            }
-            self.previewReceiver = created
-            DispatchQueue.main.async {
-                guard self.isPreviewGenerationCurrent(generation) else { return }
-                self.previewDiagnostics = "Preview receiver created for \(source.name); waiting for video"
-            }
-            self.previewCaptureLoop(receiver: created, generation: generation, sourceName: source.name)
+            let route = connectionURL.isEmpty ? "source name" : "advertised URL"
+            self.previewDiagnostics = "Preview receiver created via \(route); waiting for video"
+        }
+        previewCaptureLoop(receiver: created, generation: generation, source: source,
+                           highestBandwidth: highestBandwidth, retryAttempt: retryAttempt)
+    }
+
+    private func schedulePreviewRetry(source: NDISourceChoice, highestBandwidth: Bool,
+                                      generation: Int, retryAttempt: Int, reason: String) {
+        guard isPreviewGenerationCurrent(generation) else { return }
+        let delay = min(pow(2.0, Double(min(max(retryAttempt - 1, 0), 5))), 30)
+        let delaySeconds = Int(delay)
+        AppEventLog.shared.record("NDI", "Thumbnail preview retry \(retryAttempt) for \(source.name) in \(delaySeconds)s: \(reason)")
+        DispatchQueue.main.async {
+            guard self.isPreviewGenerationCurrent(generation) else { return }
+            self.previewStatus = "\(reason) · retrying in \(delaySeconds)s"
+            self.previewDiagnostics = "\(reason) · attempt \(retryAttempt)"
+        }
+        previewQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.startPreviewReceiver(source: source, highestBandwidth: highestBandwidth,
+                                       generation: generation, retryAttempt: retryAttempt)
         }
     }
 
@@ -450,8 +541,12 @@ final class NDIController: ObservableObject {
         }
     }
 
-    private func captureLoop(receiver: UnsafeMutableRawPointer, generation: Int, sourceName: String) {
+    private func captureLoop(receiver: UnsafeMutableRawPointer, generation: Int, sourceName: String,
+                             url: String, highestBandwidth: Bool, retryAttempt: Int) {
         var lastUIUpdate = Date.distantPast
+        var noConnectionSince: Date?
+        var shouldRetryReceiver = false
+        var currentRetryAttempt = retryAttempt
         var latestResolution = "—"
         var latestFrameRate = "—"
         var latestHasAlpha = false
@@ -459,6 +554,8 @@ final class NDIController: ObservableObject {
         var convertedVideoFrames = 0
         var conversionFailures = 0
         var lastCaptureResult: Int32 = 0
+        var didLogFirstFrame = false
+        var lastLoggedStatus: String?
         while isReceiverGenerationCurrent(generation) {
             var video = ProMapNDIVideoFrame()
             var handle: UnsafeMutableRawPointer?
@@ -469,10 +566,16 @@ final class NDIController: ObservableObject {
                 if isReceiverGenerationCurrent(generation),
                    let pixelBuffer = copyVideoFrame(video, into: &pixelBufferPool, dimensions: &pixelBufferPoolDimensions) {
                     convertedVideoFrames += 1
+                    if !didLogFirstFrame {
+                        didLogFirstFrame = true
+                        AppEventLog.shared.record("NDI", "Program receiver decoded first frame for \(sourceName): \(video.width)x\(video.height), stride=\(video.stride), FourCC=0x\(String(video.fourCC, radix: 16)), alpha=\(video.hasAlpha)")
+                    }
                     frameLock.lock()
                     latestFrame = pixelBuffer
                     lastFrameTime = Date()
                     frameLock.unlock()
+                    noConnectionSince = nil
+                    currentRetryAttempt = 0
                     let fps = video.frameRateDenominator > 0
                         ? Double(video.frameRateNumerator) / Double(video.frameRateDenominator) : 0
                     latestResolution = "\(video.width) × \(video.height)"
@@ -480,6 +583,9 @@ final class NDIController: ObservableObject {
                     latestHasAlpha = video.hasAlpha
                 } else {
                     conversionFailures += 1
+                    if conversionFailures == 1 || conversionFailures.isMultiple(of: 120) {
+                        AppEventLog.shared.record("NDI", "Program receiver frame conversion failed for \(sourceName); failures=\(conversionFailures), input=\(video.width)x\(video.height), stride=\(video.stride), data present=\(video.data != nil)")
+                    }
                 }
                 ProMapNDIReceiverFreeFrame(receiver, handle)
             }
@@ -494,6 +600,15 @@ final class NDIController: ObservableObject {
             let frameIsFresh = hasFrame && now.timeIntervalSince(lastFrameTime) < 2.5
             frameLock.unlock()
             let connected = frameIsFresh || connectionCount > 0
+            if connected {
+                noConnectionSince = nil
+            } else {
+                noConnectionSince = noConnectionSince ?? now
+                if let noConnectionSince, now.timeIntervalSince(noConnectionSince) >= 12 {
+                    shouldRetryReceiver = true
+                    break
+                }
+            }
             let status: String
             if frameIsFresh {
                 status = "Receiving \(sourceName)"
@@ -508,6 +623,10 @@ final class NDIController: ObservableObject {
             let displayedFrameRate = hasFrame ? latestFrameRate : "—"
             let displayedHasAlpha = hasFrame && latestHasAlpha
             let diagnostics = "connections \(connectionCount) · video \(capturedVideoFrames) · converted \(convertedVideoFrames) · failures \(conversionFailures) · last result \(lastCaptureResult)"
+            if status != lastLoggedStatus {
+                lastLoggedStatus = status
+                AppEventLog.shared.record("NDI", "Program receiver state: \(status); connections=\(connectionCount), captured=\(capturedVideoFrames), converted=\(convertedVideoFrames), failures=\(conversionFailures), capture result=\(lastCaptureResult)")
+            }
             DispatchQueue.main.async {
                 guard self.isReceiverGenerationCurrent(generation) else { return }
                 if self.isConnected != connected { self.isConnected = connected }
@@ -521,6 +640,11 @@ final class NDIController: ObservableObject {
         }
         if self.receiver == receiver { self.receiver = nil }
         ProMapNDIReceiverDestroy(receiver)
+        if shouldRetryReceiver, isReceiverGenerationCurrent(generation) {
+            scheduleReceiverRetry(name: sourceName, url: url, highestBandwidth: highestBandwidth,
+                                  generation: generation, retryAttempt: currentRetryAttempt + 1,
+                                  reason: "No NDI connection or video")
+        }
     }
 
     private func advanceReceiverGeneration() -> Int {
@@ -549,10 +673,15 @@ final class NDIController: ObservableObject {
         return previewGeneration == generation
     }
 
-    private func previewCaptureLoop(receiver: UnsafeMutableRawPointer, generation: Int, sourceName: String) {
+    private func previewCaptureLoop(receiver: UnsafeMutableRawPointer, generation: Int,
+                                    source: NDISourceChoice, highestBandwidth: Bool,
+                                    retryAttempt: Int) {
         var previewPool: CVPixelBufferPool?
         var previewPoolDimensions: (width: Int32, height: Int32)?
         var latestFrameTime = Date.distantPast
+        var noConnectionSince: Date?
+        var shouldRetryReceiver = false
+        var currentRetryAttempt = retryAttempt
         var latestResolution = "—"
         var lastImageUpdate = Date.distantPast
         var lastStatusUpdate = Date.distantPast
@@ -560,6 +689,8 @@ final class NDIController: ObservableObject {
         var convertedVideoFrames = 0
         var conversionFailures = 0
         var lastCaptureResult: Int32 = 0
+        var didLogFirstFrame = false
+        var lastLoggedStatus: String?
 
         while isPreviewGenerationCurrent(generation) {
             var video = ProMapNDIVideoFrame()
@@ -571,8 +702,14 @@ final class NDIController: ObservableObject {
                 if isPreviewGenerationCurrent(generation),
                    let pixelBuffer = copyVideoFrame(video, into: &previewPool, dimensions: &previewPoolDimensions) {
                     convertedVideoFrames += 1
+                    if !didLogFirstFrame {
+                        didLogFirstFrame = true
+                        AppEventLog.shared.record("NDI", "Thumbnail preview decoded first frame for \(source.name): \(video.width)x\(video.height), stride=\(video.stride), FourCC=0x\(String(video.fourCC, radix: 16)), alpha=\(video.hasAlpha)")
+                    }
                     let now = Date()
                     latestFrameTime = now
+                    noConnectionSince = nil
+                    currentRetryAttempt = 0
                     latestResolution = "\(video.width) × \(video.height)"
                     if now.timeIntervalSince(lastImageUpdate) >= 0.12,
                        let image = makePreviewImage(from: pixelBuffer) {
@@ -583,11 +720,14 @@ final class NDIController: ObservableObject {
                             self.previewImage = image
                             self.previewHasVideoFrame = true
                             self.previewResolution = displayedResolution
-                            self.previewStatus = "Receiving live frames from \(sourceName)"
+                            self.previewStatus = "Receiving live frames from \(source.name)"
                         }
                     }
                 } else {
                     conversionFailures += 1
+                    if conversionFailures == 1 || conversionFailures.isMultiple(of: 120) {
+                        AppEventLog.shared.record("NDI", "Thumbnail preview frame conversion failed for \(source.name); failures=\(conversionFailures), input=\(video.width)x\(video.height), stride=\(video.stride), data present=\(video.data != nil)")
+                    }
                 }
                 ProMapNDIReceiverFreeFrame(receiver, handle)
             }
@@ -599,10 +739,23 @@ final class NDIController: ObservableObject {
             let connectionCount = ProMapNDIReceiverConnectionCount(receiver)
             let frameIsFresh = now.timeIntervalSince(latestFrameTime) < 2.5
             let connected = frameIsFresh || connectionCount > 0
+            if connected {
+                noConnectionSince = nil
+            } else {
+                noConnectionSince = noConnectionSince ?? now
+                if let noConnectionSince, now.timeIntervalSince(noConnectionSince) >= 12 {
+                    shouldRetryReceiver = true
+                    break
+                }
+            }
             let status = frameIsFresh
-                ? "Receiving live frames from \(sourceName)"
-                : (connected ? "Connected to \(sourceName) · waiting for video" : "Connecting to \(sourceName)…")
+                ? "Receiving live frames from \(source.name)"
+                : (connected ? "Connected to \(source.name) · waiting for video" : "Connecting to \(source.name)…")
             let diagnostics = "connections \(connectionCount) · video \(capturedVideoFrames) · converted \(convertedVideoFrames) · failures \(conversionFailures) · last result \(lastCaptureResult)"
+            if status != lastLoggedStatus {
+                lastLoggedStatus = status
+                AppEventLog.shared.record("NDI", "Thumbnail preview state: \(status); connections=\(connectionCount), captured=\(capturedVideoFrames), converted=\(convertedVideoFrames), failures=\(conversionFailures), capture result=\(lastCaptureResult)")
+            }
             DispatchQueue.main.async {
                 guard self.isPreviewGenerationCurrent(generation) else { return }
                 self.previewStatus = status
@@ -612,6 +765,11 @@ final class NDIController: ObservableObject {
         }
         if self.previewReceiver == receiver { self.previewReceiver = nil }
         ProMapNDIReceiverDestroy(receiver)
+        if shouldRetryReceiver, isPreviewGenerationCurrent(generation) {
+            schedulePreviewRetry(source: source, highestBandwidth: highestBandwidth,
+                                 generation: generation, retryAttempt: currentRetryAttempt + 1,
+                                 reason: "No NDI connection or video")
+        }
     }
 
     private func makePreviewImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {

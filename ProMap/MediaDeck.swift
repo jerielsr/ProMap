@@ -14,6 +14,7 @@ final class MediaDeck: ObservableObject {
         let stillFrame: CVPixelBuffer?
         var lastFrame: CVPixelBuffer?
         var endObserver: NSObjectProtocol?
+        var statusObservation: NSKeyValueObservation?
 
         init(asset: MediaAsset, player: AVPlayer?, videoOutput: AVPlayerItemVideoOutput?, stillFrame: CVPixelBuffer?) {
             self.asset = asset
@@ -25,6 +26,7 @@ final class MediaDeck: ObservableObject {
 
         deinit {
             if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+            statusObservation?.invalidate()
         }
     }
 
@@ -68,17 +70,21 @@ final class MediaDeck: ObservableObject {
             let url = URL(fileURLWithPath: asset.path)
             guard FileManager.default.fileExists(atPath: url.path) else {
                 decoderStatus[asset.id] = "Missing file"
+                AppEventLog.shared.record("Media", "Decoder cannot find file for \(asset.name)")
                 continue
             }
             if asset.kind == .image {
                 guard let frame = Self.makeStillFrame(url: url) else {
-                    decoderStatus[asset.id] = "Unsupported image"
+                    decoderStatus[asset.id] = "Could not decode image"
+                    AppEventLog.shared.record("Media", "Image decode failed for \(asset.name)")
                     continue
                 }
                 entries[asset.id] = Entry(asset: asset, player: nil, videoOutput: nil, stillFrame: frame)
                 decoderStatus[asset.id] = "Ready"
+                AppEventLog.shared.record("Media", "Image ready: \(asset.name), \(CVPixelBufferGetWidth(frame))x\(CVPixelBufferGetHeight(frame))")
             } else {
-                let player = AVPlayer(url: url)
+                let item = AVPlayerItem(url: url)
+                let player = AVPlayer(playerItem: item)
                 player.actionAtItemEnd = .pause
                 player.isMuted = true
                 let attributes: [String: Any] = [
@@ -87,7 +93,7 @@ final class MediaDeck: ObservableObject {
                     kCVPixelBufferMetalCompatibilityKey as String: true
                 ]
                 let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attributes)
-                player.currentItem?.add(output)
+                item.add(output)
                 let entry = Entry(asset: asset, player: player, videoOutput: output, stillFrame: nil)
                 if asset.loops {
                     entry.endObserver = NotificationCenter.default.addObserver(
@@ -99,7 +105,28 @@ final class MediaDeck: ObservableObject {
                     }
                 }
                 entries[asset.id] = entry
-                decoderStatus[asset.id] = "Ready"
+                decoderStatus[asset.id] = "Loading video"
+                entry.statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self, weak player] item, _ in
+                    let observedStatus = item.status
+                    let errorMessage = item.error?.localizedDescription
+                    Task { @MainActor [weak self, weak player] in
+                        guard let self, let entry = self.entries[asset.id], entry.player === player else { return }
+                        let status: String
+                        switch observedStatus {
+                        case .unknown:
+                            status = "Loading video"
+                        case .readyToPlay:
+                            status = (player?.rate ?? 0) > 0 ? "Playing" : "Ready"
+                        case .failed:
+                            status = "Failed: \(errorMessage ?? "unknown media error")"
+                        @unknown default:
+                            status = "Unknown video state"
+                        }
+                        self.decoderStatus[asset.id] = status
+                        AppEventLog.shared.record("Media", "Video decoder \(asset.name): \(status)")
+                    }
+                }
+                AppEventLog.shared.record("Media", "Created video decoder for \(asset.name) (\(url.pathExtension.lowercased()))")
             }
         }
     }
@@ -131,20 +158,37 @@ final class MediaDeck: ObservableObject {
         guard let entry = entries[assetID] else { return }
         if let player = entry.player {
             player.isMuted = true
+            if player.currentItem?.status == .failed {
+                decoderStatus[assetID] = "Failed: \(player.currentItem?.error?.localizedDescription ?? "unknown media error")"
+                return
+            }
             player.play()
-            decoderStatus[assetID] = "Playing"
+            decoderStatus[assetID] = player.currentItem?.status == .readyToPlay ? "Playing" : "Loading video"
+        } else if entry.stillFrame != nil {
+            // A still image has no playback state; it remains renderable while
+            // its surface is active and should not be reported as paused.
+            decoderStatus[assetID] = "Ready"
         }
     }
 
     func pause(assetID: UUID) {
-        entries[assetID]?.player?.pause()
-        if entries[assetID] != nil { decoderStatus[assetID] = "Paused" }
+        guard let entry = entries[assetID] else { return }
+        entry.player?.pause()
+        if let player = entry.player {
+            decoderStatus[assetID] = player.currentItem?.status == .readyToPlay ? "Paused" : "Loading video"
+        } else {
+            decoderStatus[assetID] = "Ready"
+        }
     }
 
     func pauseAll() {
         for (id, entry) in entries {
             entry.player?.pause()
-            decoderStatus[id] = entry.stillFrame == nil ? "Paused" : "Ready"
+            if let player = entry.player {
+                decoderStatus[id] = player.currentItem?.status == .readyToPlay ? "Paused" : "Loading video"
+            } else {
+                decoderStatus[id] = "Ready"
+            }
         }
     }
 
@@ -169,8 +213,14 @@ final class MediaDeck: ObservableObject {
     }
 
     private static func makeStillFrame(url: URL) -> CVPixelBuffer? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            AppEventLog.shared.record("Media", "ImageIO could not open \(url.lastPathComponent)")
+            return nil
+        }
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            AppEventLog.shared.record("Media", "ImageIO could not decode \(url.lastPathComponent)")
+            return nil
+        }
         var pixelBuffer: CVPixelBuffer?
         let attributes: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
@@ -180,15 +230,24 @@ final class MediaDeck: ObservableObject {
         ]
         let result = CVPixelBufferCreate(kCFAllocatorDefault, image.width, image.height,
                                          kCVPixelFormatType_32BGRA, attributes as CFDictionary, &pixelBuffer)
-        guard result == kCVReturnSuccess, let pixelBuffer else { return nil }
+        guard result == kCVReturnSuccess, let pixelBuffer else {
+            AppEventLog.shared.record("Media", "Could not allocate image frame for \(url.lastPathComponent), CVReturn=\(result)")
+            return nil
+        }
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
-        guard let address = CVPixelBufferGetBaseAddress(pixelBuffer),
-              let context = CGContext(data: address, width: image.width, height: image.height,
+        guard let address = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            AppEventLog.shared.record("Media", "Image frame has no pixel storage: \(url.lastPathComponent)")
+            return nil
+        }
+        guard let context = CGContext(data: address, width: image.width, height: image.height,
                                       bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
                                       space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGBitmapInfo.byteOrder32Little
-                                        .union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)).rawValue) else { return nil }
+                                        .union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)).rawValue) else {
+            AppEventLog.shared.record("Media", "Could not create bitmap context for \(url.lastPathComponent)")
+            return nil
+        }
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         return pixelBuffer
     }

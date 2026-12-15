@@ -129,10 +129,13 @@ struct MainWorkspaceView: View {
             Button {
                 model.outputs.openAssignedOutputs()
             } label: {
-                Label("Projector", systemImage: "display")
+                Label(model.outputs.openOutputIDs.isEmpty ? "Open Projector" : "Projecting",
+                      systemImage: "display")
             }
             .buttonStyle(ToolbarButtonStyle(tint: model.outputs.openOutputIDs.isEmpty ? nil : ProMapPalette.accent))
-            .help("Open assigned fullscreen outputs")
+            .help(model.outputs.openOutputIDs.isEmpty
+                  ? "No projector window is open. Open assigned fullscreen outputs."
+                  : "Projector output is active. Bring the fullscreen output forward.")
         }
         .padding(.horizontal, 16).frame(height: 58)
         .background(ProMapPalette.panel)
@@ -528,9 +531,9 @@ private struct MappingWorkspacePanel: View {
             MappingPreview(model: model, selectedMaskID: $selectedMaskID)
                 .padding(18)
             HStack(spacing: 14) {
-                Label("Drag a surface or mask body to move it", systemImage: "hand.draw")
+                Label("Drag a surface or mask body to move it as a whole", systemImage: "hand.draw")
                 Text("·")
-                Text("Hover an edge midpoint + to insert · right-click a point to remove")
+                Text("Drag corners to keystone · hover edge midpoint + to insert · right-click point to remove")
                 Spacer()
                 if model.project.document.settings.mappingLocked {
                     Label("MAPPING LOCKED", systemImage: "lock.fill").foregroundStyle(ProMapPalette.amber)
@@ -562,6 +565,12 @@ private struct MappingPreview: View {
                 MappingOverlay(model: model, selectedMaskID: $selectedMaskID)
                     .frame(width: size.width, height: size.height)
                     .coordinateSpace(name: "mappingCanvas")
+                    .overlay(alignment: .topLeading) {
+                        OffCanvasPointEventRouter(model: model, selectedMaskID: $selectedMaskID)
+                            .frame(width: size.width, height: size.height)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
                 if model.project.isBlackout && model.project.previewSceneID == nil {
                     VStack(spacing: 8) {
                         Image(systemName: "moon.fill").font(.system(size: 22, weight: .light))
@@ -592,6 +601,183 @@ private struct MappingPreview: View {
     }
 }
 
+private struct OffCanvasPointEventRouter: NSViewRepresentable {
+    @ObservedObject var model: ProMapAppModel
+    @Binding var selectedMaskID: UUID?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(model: model, selectedMaskID: $selectedMaskID)
+    }
+
+    func makeNSView(context: Context) -> OffCanvasCanvasEventView {
+        let view = OffCanvasCanvasEventView(frame: .zero)
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: OffCanvasCanvasEventView, context: Context) {
+        context.coordinator.update(model: model, selectedMaskID: $selectedMaskID)
+    }
+
+    static func dismantleNSView(_ nsView: OffCanvasCanvasEventView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator {
+        private enum DragTarget {
+            case corner(surfaceID: UUID, index: Int, offset: CGSize)
+            case mask(surfaceID: UUID, maskID: UUID, index: Int, role: MaskRole,
+                      corners: [MappingPoint], offset: CGSize)
+        }
+
+        private var model: ProMapAppModel
+        private var selectedMaskID: Binding<UUID?>
+        private weak var view: OffCanvasCanvasEventView?
+        private var eventMonitor: Any?
+        private var activeDrag: DragTarget?
+
+        init(model: ProMapAppModel, selectedMaskID: Binding<UUID?>) {
+            self.model = model
+            self.selectedMaskID = selectedMaskID
+        }
+
+        func update(model: ProMapAppModel, selectedMaskID: Binding<UUID?>) {
+            self.model = model
+            self.selectedMaskID = selectedMaskID
+        }
+
+        func attach(to view: OffCanvasCanvasEventView) {
+            self.view = view
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+                guard let self else { return event }
+                return self.handle(event)
+            }
+        }
+
+        func detach() {
+            if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+            eventMonitor = nil
+            activeDrag = nil
+            view = nil
+        }
+
+        private func handle(_ event: NSEvent) -> NSEvent? {
+            guard let view, let window = view.window, event.window === window else {
+                if event.type == .leftMouseUp { activeDrag = nil }
+                return event
+            }
+            let location = view.convert(event.locationInWindow, from: nil)
+
+            switch event.type {
+            case .leftMouseDown:
+                activeDrag = nil
+                guard canEdit, let surface = model.project.selectedSurface, !surface.isLocked,
+                      let target = dragTarget(at: location, in: surface, canvasSize: view.bounds.size) else {
+                    return event
+                }
+                activeDrag = target
+                switch target {
+                case .corner(let surfaceID, _, _):
+                    model.project.selectedSurfaceID = surfaceID
+                case .mask(let surfaceID, let maskID, _, _, _, _):
+                    model.project.selectedSurfaceID = surfaceID
+                    selectedMaskID.wrappedValue = maskID
+                }
+                update(target, at: location, canvasSize: view.bounds.size)
+                return nil
+            case .leftMouseDragged:
+                guard let activeDrag else { return event }
+                update(activeDrag, at: location, canvasSize: view.bounds.size)
+                return nil
+            case .leftMouseUp:
+                guard activeDrag != nil else { return event }
+                activeDrag = nil
+                return nil
+            default:
+                return event
+            }
+        }
+
+        private var canEdit: Bool {
+            !model.project.isFrozen
+                && !model.project.document.settings.mappingLocked
+                && !model.project.document.settings.operatorMode
+                && model.project.previewSceneID == nil
+        }
+
+        private func dragTarget(at location: CGPoint, in surface: ProjectionSurface,
+                                canvasSize: CGSize) -> DragTarget? {
+            var closestTarget: DragTarget?
+            var closestDistanceSquared = CGFloat(24 * 24)
+
+            for (index, point) in surface.corners.enumerated() {
+                let position = CGPoint(x: CGFloat(point.x) * canvasSize.width,
+                                      y: CGFloat(point.y) * canvasSize.height)
+                guard isOutsideCanvas(position, size: canvasSize) else { continue }
+                let distanceSquared = squaredDistance(position, location)
+                guard distanceSquared <= closestDistanceSquared else { continue }
+                closestDistanceSquared = distanceSquared
+                closestTarget = .corner(surfaceID: surface.id, index: index,
+                                        offset: CGSize(width: position.x - location.x,
+                                                       height: position.y - location.y))
+            }
+
+            for mask in surface.masks where mask.isEnabled || mask.id == selectedMaskID.wrappedValue {
+                for (index, point) in mask.points.enumerated() {
+                    let normalizedPoint = mask.role == .input
+                        ? MappingGeometry.mapSourcePoint(point, corners: surface.corners)
+                        : CGPoint(x: CGFloat(point.x), y: CGFloat(point.y))
+                    let position = CGPoint(x: normalizedPoint.x * canvasSize.width,
+                                           y: normalizedPoint.y * canvasSize.height)
+                    guard isOutsideCanvas(position, size: canvasSize) else { continue }
+                    let distanceSquared = squaredDistance(position, location)
+                    guard distanceSquared < closestDistanceSquared else { continue }
+                    closestDistanceSquared = distanceSquared
+                    closestTarget = .mask(surfaceID: surface.id, maskID: mask.id, index: index,
+                                          role: mask.role, corners: surface.corners,
+                                          offset: CGSize(width: position.x - location.x,
+                                                         height: position.y - location.y))
+                }
+            }
+            return closestTarget
+        }
+
+        private func isOutsideCanvas(_ point: CGPoint, size: CGSize) -> Bool {
+            point.x < 0 || point.x > size.width || point.y < 0 || point.y > size.height
+        }
+
+        private func squaredDistance(_ first: CGPoint, _ second: CGPoint) -> CGFloat {
+            let dx = first.x - second.x
+            let dy = first.y - second.y
+            return dx * dx + dy * dy
+        }
+
+        private func update(_ target: DragTarget, at location: CGPoint, canvasSize: CGSize) {
+            switch target {
+            case .corner(let surfaceID, let index, let offset):
+                model.project.updateCorner(surfaceID: surfaceID, index: index,
+                    point: MappingPoint(Double((location.x + offset.width) / max(canvasSize.width, 1)),
+                                        Double((location.y + offset.height) / max(canvasSize.height, 1))))
+            case .mask(let surfaceID, let maskID, let index, let role, let corners, let offset):
+                let outputPoint = MappingPoint(Double((location.x + offset.width) / max(canvasSize.width, 1)),
+                                               Double((location.y + offset.height) / max(canvasSize.height, 1)))
+                let targetPoint = role == .input
+                    ? MappingGeometry.inverseMapOutputPoint(outputPoint, corners: corners)
+                    : outputPoint
+                model.project.updateMask(surfaceID: surfaceID, maskID: maskID) { mask in
+                    guard mask.points.indices.contains(index) else { return }
+                    mask.points[index] = targetPoint.clamped()
+                }
+            }
+        }
+    }
+}
+
+private final class OffCanvasCanvasEventView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 private struct MappingOverlay: View {
     @ObservedObject var model: ProMapAppModel
     @Binding var selectedMaskID: UUID?
@@ -599,10 +785,14 @@ private struct MappingOverlay: View {
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
+            let previewScene = model.project.previewSceneID.flatMap { id in
+                model.project.document.scenes.first(where: { $0.id == id })
+            }
+            let globalExclusions = previewScene?.globalExclusions ?? model.project.document.globalExclusions
             ZStack(alignment: .topLeading) {
                 MappingArtwork(surfaces: model.project.surfacesForSelectedOutput,
                                media: model.project.document.media,
-                               globalExclusions: model.project.document.globalExclusions,
+                               globalExclusions: globalExclusions,
                                calibrationPattern: model.project.calibrationPattern,
                                selectedSurfaceID: model.project.selectedSurfaceID,
                                selectedMaskID: selectedMaskID)
@@ -611,7 +801,7 @@ private struct MappingOverlay: View {
                         SurfaceQuadDragHandle(model: model, surface: surface, canvasSize: size)
                         SurfaceMaskHandles(model: model, surface: surface, canvasSize: size,
                                            selectedMaskID: $selectedMaskID)
-                        GlobalExclusionHandles(model: model, masks: model.project.document.globalExclusions,
+                        GlobalExclusionHandles(model: model, masks: globalExclusions,
                                                canvasSize: size, selectedMaskID: $selectedMaskID)
                         SurfaceCornerHandles(model: model, surface: surface, canvasSize: size)
                     }
@@ -620,7 +810,8 @@ private struct MappingOverlay: View {
             .contentShape(Rectangle())
             .onTapGesture { if !model.project.document.settings.mappingLocked { model.project.selectedSurfaceID = model.project.selectedSurfaceID ?? model.project.surfacesForSelectedOutput.first?.id } }
         }
-        .allowsHitTesting(!model.project.isFrozen && !model.project.document.settings.mappingLocked && !model.project.document.settings.operatorMode)
+        .allowsHitTesting(!model.project.isFrozen && !model.project.document.settings.mappingLocked
+                          && !model.project.document.settings.operatorMode && model.project.previewSceneID == nil)
     }
 }
 
@@ -702,15 +893,20 @@ private struct MappingPolygonShape: Shape {
     }
 }
 
-private struct MaskEdgeHitShape: Shape {
+private struct MaskEdgeInsertionHitShape: Shape {
     let start: CGPoint
     let end: CGPoint
+    let buttonCenter: CGPoint
 
     func path(in rect: CGRect) -> Path {
         var edge = Path()
         edge.move(to: start)
         edge.addLine(to: end)
-        return edge.strokedPath(StrokeStyle(lineWidth: 28, lineCap: .round))
+
+        var hitArea = edge.strokedPath(StrokeStyle(lineWidth: 28, lineCap: .round))
+        hitArea.addEllipse(in: CGRect(x: buttonCenter.x - 19, y: buttonCenter.y - 19,
+                                       width: 38, height: 38))
+        return hitArea
     }
 }
 
@@ -818,7 +1014,8 @@ private struct MaskEdgeInsertionHandles: View {
             } else {
                 outputPoint = point
             }
-            return CGPoint(x: outputPoint.x * canvasSize.width, y: outputPoint.y * canvasSize.height)
+            return CGPoint(x: CGFloat(outputPoint.x) * canvasSize.width,
+                           y: CGFloat(outputPoint.y) * canvasSize.height)
         }
     }
 
@@ -868,10 +1065,10 @@ private struct MaskEdgeInsertionControl: View {
     @State private var isHovered = false
 
     private var hitBounds: CGRect {
-        let minimumX = min(start.x, end.x) - 15
-        let minimumY = min(start.y, end.y) - 15
-        let maximumX = max(start.x, end.x) + 15
-        let maximumY = max(start.y, end.y) + 15
+        let minimumX = min(start.x, end.x) - 20
+        let minimumY = min(start.y, end.y) - 20
+        let maximumX = max(start.x, end.x) + 20
+        let maximumY = max(start.y, end.y) + 20
         return CGRect(x: minimumX, y: minimumY,
                       width: max(maximumX - minimumX, 1), height: max(maximumY - minimumY, 1))
     }
@@ -880,27 +1077,33 @@ private struct MaskEdgeInsertionControl: View {
         let bounds = hitBounds
         let localStart = CGPoint(x: start.x - bounds.minX, y: start.y - bounds.minY)
         let localEnd = CGPoint(x: end.x - bounds.minX, y: end.y - bounds.minY)
-        let edgeShape = MaskEdgeHitShape(start: localStart, end: localEnd)
-        ZStack(alignment: .topLeading) {
-            edgeShape.fill(Color.clear)
-                .contentShape(edgeShape)
-                .onHover { isHovered = $0 }
-            if isHovered {
-                Button(action: onInsert) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(color)
-                        .frame(width: 24, height: 24)
-                        .background(Color.black.opacity(0.95), in: Circle())
-                        .overlay(Circle().stroke(color, lineWidth: 1.5))
-                }
-                .buttonStyle(.plain)
-                .help("Add a point at the midpoint of this edge")
-                .disabled(!canAdd)
-                .position(x: midpoint.x - bounds.minX, y: midpoint.y - bounds.minY)
+        let localMidpoint = CGPoint(x: midpoint.x - bounds.minX, y: midpoint.y - bounds.minY)
+        let hitShape = MaskEdgeInsertionHitShape(start: localStart, end: localEnd,
+                                                buttonCenter: localMidpoint)
+        Button(action: onInsert) {
+            ZStack(alignment: .topLeading) {
+                Color.clear
+                Circle()
+                    .fill(Color.black.opacity(0.95))
+                    .overlay(Circle().stroke(color, lineWidth: 1.5))
+                    .overlay {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(color)
+                    }
+                    .frame(width: 30, height: 30)
+                    .opacity(isHovered ? 1 : 0)
+                    .position(x: localMidpoint.x, y: localMidpoint.y)
+                    .allowsHitTesting(false)
             }
+            .frame(width: bounds.width, height: bounds.height)
+            .contentShape(hitShape)
         }
-        .frame(width: bounds.width, height: bounds.height)
+        .buttonStyle(.plain)
+        .help("Add a point at the midpoint of this edge")
+        .accessibilityLabel("Add mask point")
+        .disabled(!canAdd)
+        .onHover { isHovered = $0 }
         .position(x: bounds.midX, y: bounds.midY)
     }
 }
@@ -911,20 +1114,65 @@ private struct SurfaceCornerHandles: View {
     let canvasSize: CGSize
 
     var body: some View {
-        ForEach(Array(surface.corners.enumerated()), id: \.offset) { item in
-            let index = item.offset
-            let point = item.element
-            CornerHandle(number: index + 1, color: ProMapPalette.accent)
-                .position(x: CGFloat(point.x) * canvasSize.width, y: CGFloat(point.y) * canvasSize.height)
-                .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
-                    .onChanged { value in
-                        model.project.updateCorner(surfaceID: surface.id, index: index,
-                            point: MappingPoint(Double(value.location.x / max(canvasSize.width, 1)),
-                                                Double(value.location.y / max(canvasSize.height, 1))))
-                    })
-                .onTapGesture { model.project.selectedSurfaceID = surface.id }
-                .allowsHitTesting(!surface.isLocked)
+        ZStack(alignment: .topLeading) {
+            ForEach(Array(surface.corners.enumerated()), id: \.offset) { item in
+                SurfaceCornerHandle(model: model, surface: surface, index: item.offset,
+                                    point: item.element, canvasSize: canvasSize)
+            }
         }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+        .allowsHitTesting(!surface.isLocked)
+    }
+}
+
+private struct SurfaceCornerHandle: View {
+    @ObservedObject var model: ProMapAppModel
+    let surface: ProjectionSurface
+    let index: Int
+    let point: MappingPoint
+    let canvasSize: CGSize
+
+    @State private var dragOffset: CGSize?
+
+    private var pointPosition: CGPoint {
+        CGPoint(x: CGFloat(point.x) * canvasSize.width,
+                y: CGFloat(point.y) * canvasSize.height)
+    }
+
+    var body: some View {
+        ZStack {
+            CornerHandle(number: index + 1, color: ProMapPalette.accent)
+            Rectangle().fill(Color.clear)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .frame(width: 44, height: 44)
+        .position(pointPosition)
+        .gesture(dragGesture)
+        .onTapGesture { model.project.selectedSurfaceID = surface.id }
+        .help("Drag corner \(index + 1)")
+        .accessibilityLabel("Corner \(index + 1)")
+        .accessibilityHint("Drag to move this corner")
+        .allowsHitTesting(!surface.isLocked)
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
+            .onChanged { value in
+                let offset: CGSize
+                if let dragOffset {
+                    offset = dragOffset
+                } else {
+                    offset = CGSize(width: pointPosition.x - value.location.x,
+                                    height: pointPosition.y - value.location.y)
+                    dragOffset = offset
+                }
+
+                model.project.updateCorner(surfaceID: surface.id, index: index,
+                    point: MappingPoint(Double((value.location.x + offset.width) / max(canvasSize.width, 1)),
+                                        Double((value.location.y + offset.height) / max(canvasSize.height, 1))))
+            }
+            .onEnded { _ in dragOffset = nil }
     }
 }
 
@@ -962,13 +1210,43 @@ private struct SurfaceMaskPointHandle: View {
     let canvasSize: CGSize
     @Binding var selectedMaskID: UUID?
 
+    @State private var dragOffset: CGSize?
+
     private var displayPoint: CGPoint {
         mask.role == .input
             ? MappingGeometry.mapSourcePoint(point, corners: surface.corners)
             : CGPoint(x: point.x, y: point.y)
     }
 
+    private var pointPosition: CGPoint {
+        CGPoint(x: displayPoint.x * canvasSize.width,
+                y: displayPoint.y * canvasSize.height)
+    }
+
     var body: some View {
+        ZStack {
+            pointMarker
+            Rectangle().fill(Color.clear)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .frame(width: 44, height: 44)
+        .position(pointPosition)
+        .gesture(dragGesture)
+        .onTapGesture { selectedMaskID = mask.id }
+        .contextMenu {
+            Button("Remove point", role: .destructive) {
+                model.project.removeMaskPoint(surfaceID: surface.id, maskID: mask.id, index: index)
+            }
+            .disabled(mask.points.count <= 3)
+        }
+        .help("Drag to move this mask point")
+        .accessibilityLabel("Mask point \(index + 1)")
+        .accessibilityHint("Drag to move this mask point")
+        .allowsHitTesting(!surface.isLocked)
+    }
+
+    private var pointMarker: some View {
         ZStack {
             Circle().fill(Color.white).frame(width: 22, height: 22)
             Circle().fill(Color.black.opacity(0.9)).frame(width: 18, height: 18)
@@ -979,12 +1257,24 @@ private struct SurfaceMaskPointHandle: View {
         }
         .frame(width: 26, height: 26)
         .shadow(color: .black.opacity(0.8), radius: 3, y: 1)
-        .position(x: displayPoint.x * canvasSize.width, y: displayPoint.y * canvasSize.height)
-        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("mappingCanvas"))
             .onChanged { value in
                 selectedMaskID = mask.id
-                let outputPoint = MappingPoint(Double(value.location.x / max(canvasSize.width, 1)),
-                                               Double(value.location.y / max(canvasSize.height, 1)))
+
+                let offset: CGSize
+                if let dragOffset {
+                    offset = dragOffset
+                } else {
+                    offset = CGSize(width: pointPosition.x - value.location.x,
+                                    height: pointPosition.y - value.location.y)
+                    dragOffset = offset
+                }
+
+                let outputPoint = MappingPoint(Double((value.location.x + offset.width) / max(canvasSize.width, 1)),
+                                               Double((value.location.y + offset.height) / max(canvasSize.height, 1)))
                 let target = mask.role == .input
                     ? MappingGeometry.inverseMapOutputPoint(outputPoint, corners: surface.corners)
                     : outputPoint
@@ -992,15 +1282,8 @@ private struct SurfaceMaskPointHandle: View {
                     guard targetMask.points.indices.contains(index) else { return }
                     targetMask.points[index] = target.clamped()
                 }
-            })
-        .onTapGesture { selectedMaskID = mask.id }
-        .contextMenu {
-            Button("Remove point", role: .destructive) {
-                model.project.removeMaskPoint(surfaceID: surface.id, maskID: mask.id, index: index)
             }
-            .disabled(mask.points.count <= 3)
-        }
-        .allowsHitTesting(!surface.isLocked)
+            .onEnded { _ in dragOffset = nil }
     }
 }
 
@@ -1203,7 +1486,7 @@ private struct SurfaceInspectorPanel: View {
                         Button(asset.name) {
                             model.project.updateSurface(surface.id) { $0.sourceID = asset.id; $0.isVisible = true }
                             if asset.kind == .ndi { model.project.selectedMediaID = asset.id }
-                            model.project.isBlackout = false
+                            model.project.setBlackout(false)
                         }
                     }
                 } label: {
@@ -1575,8 +1858,9 @@ private struct ScenesWorkspacePanel: View {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 10) {
                         TextField("Scene name (optional)", text: $sceneName).textFieldStyle(.roundedBorder).frame(maxWidth: 260)
-                        Text("Scenes recall sources and visibility—not physical mapping.")
+                        Text("Scenes capture sources, visibility, and global exclusion zones—not physical mapping. Capture or update each scene after setting the zone state you want.")
                             .font(.system(size: 10)).foregroundStyle(ProMapPalette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if model.project.document.scenes.isEmpty {
                         emptyScenes
@@ -1639,6 +1923,7 @@ private struct ScenesWorkspacePanel: View {
                     Divider()
                     TriggerReferenceActions(token: scene.triggerToken, http: model.http)
                     Button("Add to cue list") { model.project.addCue(for: scene) }
+                    Button("Update from current state") { model.project.updateSceneFromCurrentState(scene.id) }
                     Divider()
                     Button("Delete scene", role: .destructive) { model.project.document.scenes.removeAll { $0.id == scene.id } }
                 } label: { Image(systemName: "ellipsis").foregroundStyle(ProMapPalette.secondary).frame(width: 24, height: 24) }
@@ -1651,6 +1936,7 @@ private struct ScenesWorkspacePanel: View {
                 Text(String(format: "%.1fs", scene.duration))
                 Text("·")
                 Text("\(scene.surfaceStates.filter(\.isVisible).count) visible surfaces")
+                Text(scene.globalExclusions.map { "\($0.filter(\.isEnabled).count) active zones" } ?? "Live global zones")
             }
             .font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(ProMapPalette.secondary)
             HStack(spacing: 7) {
@@ -1888,7 +2174,7 @@ private struct DiagnosticsWorkspacePanel: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         Text(updatedAtLabel).font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
                         Button { copyDiagnosticReport() } label: {
-                            Label("Copy report", systemImage: "doc.on.doc")
+                            Label("Copy report & logs", systemImage: "doc.on.doc")
                         }
                         .buttonStyle(InspectorActionStyle())
                     }
@@ -1926,6 +2212,10 @@ private struct DiagnosticsWorkspacePanel: View {
                     diagnosticRow("NDI preview", model.ndi.previewStatus)
                     diagnosticRow("NDI preview counters", model.ndi.previewDiagnostics)
                     diagnosticRow("Media library", "\(model.project.document.media.count) source(s) · \(activeMedia.count) visible")
+                    diagnosticRow("Program state", "\(model.project.isBlackout ? "BLACKOUT" : "PROGRAM") · \(model.project.isFrozen ? "frozen" : "running")")
+                    diagnosticRow("Editor preview renderer", editorPreviewRendererStatus)
+                    diagnosticRow("Output routing", outputRoutingSummary)
+                    diagnosticRow("Surface mapping", surfaceRoutingSummary)
                     if activeMedia.isEmpty {
                         diagnosticRow("Visible media decoders", "No visible source is assigned to a surface")
                     } else {
@@ -1977,6 +2267,35 @@ private struct DiagnosticsWorkspacePanel: View {
         model.outputs.openOutputIDs.isEmpty ? "Open a projector window to collect render metrics" : detail
     }
 
+    private var editorPreviewRendererStatus: String {
+        guard let entry = AppEventLog.shared.latestEntry(containing: "Editor preview surface") else {
+            return "Waiting for renderer diagnostics"
+        }
+        return entry.components(separatedBy: "] ").last ?? entry
+    }
+
+    private var outputRoutingSummary: String {
+        model.project.document.outputs.map { output in
+            let displayName: String
+            if let displayID = output.displayID {
+                displayName = model.project.physicalDisplays.first(where: { $0.id == displayID })?.name ?? "display disconnected"
+            } else {
+                displayName = "unassigned"
+            }
+            let state = model.outputs.openOutputIDs.contains(output.id) ? "window open" : "window closed"
+            return "\(output.name) → \(displayName) (\(output.isEnabled ? "enabled" : "disabled"), \(state))"
+        }.joined(separator: "; ")
+    }
+
+    private var surfaceRoutingSummary: String {
+        model.project.document.surfaces.map { surface in
+            let sourceName = surface.sourceID.flatMap { sourceID in
+                model.project.document.media.first(where: { $0.id == sourceID })?.name
+            } ?? "no source"
+            return "\(surface.name) → \(sourceName) (\(surface.isVisible ? "visible" : "hidden"))"
+        }.joined(separator: "; ")
+    }
+
     private func copyDiagnosticReport() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(diagnosticReport, forType: .string)
@@ -2012,6 +2331,10 @@ private struct DiagnosticsWorkspacePanel: View {
             "  Process CPU: \(cpu) · memory: \(memory)",
             "  Late submissions: \(metrics.lateSubmissions) · dropped frames: \(metrics.droppedFrames)",
             "  Frame-buffer estimate: \(String(format: "%.1f MB", estimatedSourceMemoryMB))",
+            "  Program state: \(model.project.isBlackout ? "BLACKOUT" : "PROGRAM") · \(model.project.isFrozen ? "frozen" : "running")",
+            "  Output routing: \(outputRoutingSummary)",
+            "  Surface mapping: \(surfaceRoutingSummary)",
+            "  Editor preview renderer: \(editorPreviewRendererStatus)",
             "",
             "NDI",
             "  Runtime: \(model.ndi.runtimeAvailable ? "loaded" : "unavailable")",
@@ -2029,6 +2352,12 @@ private struct DiagnosticsWorkspacePanel: View {
             "Displays",
             "  Physical displays: \(model.project.physicalDisplays.count)",
             "  Configured outputs: \(model.project.document.outputs.count)",
+            "",
+            "Recent application events (latest 120)",
+            AppEventLog.shared.recentEntries(limit: 120).isEmpty
+                ? "  No diagnostic events recorded"
+                : AppEventLog.shared.recentEntries(limit: 120).map { "  \($0)" }.joined(separator: "\n"),
+            "Full log file: \(AppEventLog.shared.logFilePath ?? "unavailable")",
             "",
             "HTTP external control",
             "  Enabled: \(settings.httpEnabled)",
@@ -2219,6 +2548,13 @@ struct SettingsWorkspaceView: View {
             settingsCard("OUTPUT SAFETY", symbol: "shield") {
                 settingToggle("Start in blackout", keyPath: \.blackoutOnLaunch,
                               detail: "Projector output always starts black until restored by the operator.")
+                settingRow("Blackout fade time") {
+                    Stepper("\(String(format: "%.1f", model.project.document.settings.blackoutFadeDuration)) s",
+                            value: setting(\.blackoutFadeDuration), in: 0...10, step: 0.1)
+                        .frame(width: 150)
+                }
+                Text("Used when blackout is toggled and at the end of a cue list. Set to 0 for an instant cut.")
+                    .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
                 settingToggle("Restore output when projector reconnects", keyPath: \.autoReconnectDisplays,
                               detail: "Reconnect only to the previously assigned display; never reroute to another screen.")
                 settingToggle("Lock mapping during live operation", keyPath: \.mappingLocked,
@@ -2490,6 +2826,23 @@ struct SettingsWorkspaceView: View {
                         .font(.system(size: 8, design: .monospaced)).foregroundStyle(ProMapPalette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                HStack(spacing: 8) {
+                    Button {
+                        model.ndi.requestLocalNetworkPermissionAndReconnect()
+                    } label: {
+                        Label("Request permission & retry", systemImage: "network")
+                    }
+                    .buttonStyle(InspectorActionStyle())
+                    Button {
+                        openPrivacySecuritySettings()
+                    } label: {
+                        Label("Open Local Network settings", systemImage: "arrow.up.forward.app")
+                    }
+                    .buttonStyle(InspectorActionStyle())
+                }
+                Text("Requests macOS Local Network access if needed, then reconnects active NDI inputs. If permission was previously denied, enable ProMap in Privacy & Security.")
+                    .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if model.ndi.status.localizedCaseInsensitiveContains("waiting for video") {
                     Text("The source is connected but has not sent a video frame. In FreeShow, enable NDI on the intended output and make that output active (Present).")
                         .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)

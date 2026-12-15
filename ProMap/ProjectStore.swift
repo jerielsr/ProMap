@@ -24,6 +24,7 @@ final class ProjectStore: ObservableObject {
     @Published var selectedOutputID = ProjectionOutput.mainID
     @Published var selectedMediaID: UUID?
     @Published var isBlackout = true
+    @Published var blackoutOpacity: Double = 0
     @Published var isFrozen = false
     @Published var calibrationPattern: CalibrationPattern = .off {
         didSet { if calibrationPattern == .off { stopSurfaceFlash() } }
@@ -37,6 +38,7 @@ final class ProjectStore: ObservableObject {
     @Published var transitionDirection: WipeDirection = .leftToRight
     @Published var transitionColor: CodableColor = .black
     @Published var transitionFrom: [SurfaceSceneState] = []
+    @Published var transitionFromGlobalExclusions: [MappingMask]?
     @Published var statusMessage = "Ready"
     @Published var recoveryAvailable = false
     @Published var cueIndex: Int = -1
@@ -47,6 +49,8 @@ final class ProjectStore: ObservableObject {
     private var autosaveWork: DispatchWorkItem?
     private var transitionWork: DispatchWorkItem?
     private var transitionGeneration = 0
+    private var blackoutFadeTimer: DispatchSourceTimer?
+    private var blackoutFadeGeneration = 0
     private var cueAdvanceWork: DispatchWorkItem?
     private var cueAdvanceGeneration = 0
     private var maskFadeWork: [UUID: DispatchWorkItem] = [:]
@@ -75,6 +79,7 @@ final class ProjectStore: ObservableObject {
     deinit {
         if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
         calibrationFlashTimer?.cancel()
+        blackoutFadeTimer?.cancel()
     }
 
     var selectedSurface: ProjectionSurface? {
@@ -97,7 +102,7 @@ final class ProjectStore: ObservableObject {
     }
 
     func refreshPhysicalDisplays() {
-        physicalDisplays = NSScreen.screens.compactMap { screen in
+        let refreshedDisplays: [PhysicalDisplay] = NSScreen.screens.compactMap { screen -> PhysicalDisplay? in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             let displayID = CGDirectDisplayID(number.uint32Value)
             let mode = CGDisplayCopyDisplayMode(displayID)
@@ -111,6 +116,11 @@ final class ProjectStore: ObservableObject {
                 refreshRate: mode?.refreshRate ?? 0
             )
         }
+        if refreshedDisplays != physicalDisplays {
+            let summary = refreshedDisplays.map { "\($0.name) \($0.width)x\($0.height)" }.joined(separator: ", ")
+            AppEventLog.shared.record("Display", "Physical displays changed: \(summary.isEmpty ? "none" : summary)")
+        }
+        physicalDisplays = refreshedDisplays
     }
 
     func importMedia() {
@@ -119,27 +129,40 @@ final class ProjectStore: ObservableObject {
         panel.prompt = "Import"
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.movie, .image]
-        guard panel.runModal() == .OK else { return }
+        panel.allowedContentTypes = [.movie, .video, .image]
+        guard panel.runModal() == .OK else {
+            AppEventLog.shared.record("Media", "Import picker cancelled")
+            return
+        }
         importMedia(urls: panel.urls)
     }
 
     func importMedia(urls: [URL]) {
         var added: [MediaAsset] = []
+        var skippedCount = 0
         for url in urls {
             let ext = url.pathExtension.lowercased()
             let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "tif", "tiff", "gif", "bmp"]
             let mediaType = UTType(filenameExtension: ext)
-            guard imageExtensions.contains(ext) || mediaType?.conforms(to: .movie) == true || mediaType?.conforms(to: .video) == true else {
+            let isImage = imageExtensions.contains(ext) || mediaType?.conforms(to: .image) == true
+            let isVideo = mediaType?.conforms(to: .movie) == true || mediaType?.conforms(to: .video) == true
+            guard isImage || isVideo else {
+                skippedCount += 1
+                AppEventLog.shared.record("Media", "Skipped unsupported import: \(url.lastPathComponent)")
                 statusMessage = "Skipped unsupported file: \(url.lastPathComponent)"
                 continue
             }
-            let kind: MediaKind = imageExtensions.contains(ext) ? .image : .video
+            let kind: MediaKind = isImage ? .image : .video
             let asset = MediaAsset(id: UUID(), name: url.deletingPathExtension().lastPathComponent,
                                    kind: kind, path: url.path)
             added.append(asset)
+            AppEventLog.shared.record("Media", "Accepted \(kind.rawValue) import: \(url.lastPathComponent), file exists=\(FileManager.default.fileExists(atPath: url.path))")
         }
-        guard !added.isEmpty else { return }
+        guard !added.isEmpty else {
+            if !urls.isEmpty { statusMessage = "No supported media files were imported" }
+            AppEventLog.shared.record("Media", "Import finished: 0 added, \(skippedCount) unsupported")
+            return
+        }
         document.media.append(contentsOf: added)
         guard let first = added.first else { return }
         selectedMediaID = first.id
@@ -149,11 +172,12 @@ final class ProjectStore: ObservableObject {
                 surface.sourceID = first.id
                 surface.isVisible = true
             }
-            isBlackout = false
+            setBlackout(false)
             statusMessage = "Imported and showing \(first.name)"
         } else {
             statusMessage = "Imported \(added.count) media item\(added.count == 1 ? "" : "s")"
         }
+        AppEventLog.shared.record("Media", "Import finished: \(added.count) added, \(skippedCount) unsupported; first item \(first.name) assigned=\(assignmentSurfaceID != nil)")
     }
 
     @discardableResult
@@ -184,7 +208,7 @@ final class ProjectStore: ObservableObject {
             surface.sourceID = media.id
             surface.isVisible = true
         }
-        isBlackout = false
+        setBlackout(false)
         statusMessage = "Showing \(media.name)"
     }
 
@@ -543,9 +567,50 @@ final class ProjectStore: ObservableObject {
         }
     }
 
-    func setBlackout(_ value: Bool) {
+    func configureInitialBlackout() {
+        cancelBlackoutFade()
+        isBlackout = document.settings.blackoutOnLaunch
+        blackoutOpacity = isBlackout ? 0 : 1
+    }
+
+    func setBlackout(_ value: Bool, duration: Double? = nil) {
+        guard isBlackout != value else { return }
+        cancelBlackoutFade()
+        let generation = blackoutFadeGeneration
+        let startOpacity = blackoutOpacity
+        let targetOpacity = value ? 0.0 : 1.0
+        let fadeDuration = min(max(duration ?? document.settings.blackoutFadeDuration, 0), 10)
         isBlackout = value
         statusMessage = value ? "Output blacked out" : "Output active"
+        AppEventLog.shared.record("Output", value ? "Program output entering blackout over \(fadeDuration)s" : "Program output restoring over \(fadeDuration)s")
+
+        guard fadeDuration > 0, abs(startOpacity - targetOpacity) > 0.0001 else {
+            blackoutOpacity = targetOpacity
+            return
+        }
+
+        let startTime = ProcessInfo.processInfo.systemUptime
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(16))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.blackoutFadeGeneration == generation else { return }
+            let elapsed = ProcessInfo.processInfo.systemUptime - startTime
+            let progress = min(max(elapsed / fadeDuration, 0), 1)
+            self.blackoutOpacity = startOpacity + (targetOpacity - startOpacity) * progress
+            if progress >= 1 {
+                self.blackoutOpacity = targetOpacity
+                self.blackoutFadeTimer?.cancel()
+                self.blackoutFadeTimer = nil
+            }
+        }
+        blackoutFadeTimer = timer
+        timer.resume()
+    }
+
+    private func cancelBlackoutFade() {
+        blackoutFadeGeneration &+= 1
+        blackoutFadeTimer?.cancel()
+        blackoutFadeTimer = nil
     }
 
     func previewScene(_ id: UUID?) {
@@ -576,7 +641,16 @@ final class ProjectStore: ObservableObject {
     }
 
     func clearOutput() {
+        cancelBlackoutFade()
+        transitionWork?.cancel()
+        transitionGeneration &+= 1
         isBlackout = true
+        blackoutOpacity = 0
+        transitionFrom = []
+        transitionFromGlobalExclusions = nil
+        transitionStyle = .cut
+        transitionProgress = 1
+        transitionOverlay = 1
         document.surfaces = document.surfaces.map { surface in
             var value = surface
             value.sourceID = nil
@@ -592,26 +666,40 @@ final class ProjectStore: ObservableObject {
         }
         let scene = ProjectionScene(name: sceneName?.isEmpty == false ? sceneName! : "Scene \(document.scenes.count + 1)",
                                     surfaceStates: states,
+                                    globalExclusions: document.globalExclusions,
                                     duration: document.settings.defaultTransitionDuration)
         document.scenes.append(scene)
         statusMessage = "Captured \(scene.name)"
     }
 
+    func updateSceneFromCurrentState(_ id: UUID) {
+        guard let index = document.scenes.firstIndex(where: { $0.id == id }) else { return }
+        document.scenes[index].surfaceStates = document.surfaces.map {
+            SurfaceSceneState(surfaceID: $0.id, sourceID: $0.sourceID, isVisible: $0.isVisible, opacity: $0.opacity)
+        }
+        document.scenes[index].globalExclusions = document.globalExclusions
+        statusMessage = "Updated scene: \(document.scenes[index].name)"
+    }
+
     func recallScene(_ id: UUID, duration: Double? = nil) {
         guard let scene = document.scenes.first(where: { $0.id == id }) else { return }
         previewSceneID = nil
+        cancelBlackoutFade()
         let transitionDuration = min(max(duration ?? scene.duration, 0), 10)
+        let previousGlobalExclusions = document.globalExclusions
         transitionGeneration &+= 1
         let generation = transitionGeneration
         transitionWork?.cancel()
         transitionOverlay = 1
         transitionProgress = 1
         transitionFrom = []
+        transitionFromGlobalExclusions = nil
         transitionDirection = scene.wipeDirection
         transitionColor = scene.dipColor
         if scene.transition == .cut || transitionDuration == 0 {
             apply(scene)
             transitionStyle = .cut
+            blackoutOpacity = 1
             isBlackout = false
             statusMessage = "Took \(scene.name)"
             return
@@ -630,6 +718,7 @@ final class ProjectStore: ObservableObject {
             let midpoint = DispatchWorkItem { [weak self] in
                 guard let self, self.transitionGeneration == generation else { return }
                 self.apply(scene)
+                self.blackoutOpacity = 1
                 self.isBlackout = false
                 for step in 1...steps {
                     let work = DispatchWorkItem { [weak self] in
@@ -649,9 +738,13 @@ final class ProjectStore: ObservableObject {
         transitionFrom = document.surfaces.map {
             SurfaceSceneState(surfaceID: $0.id, sourceID: $0.sourceID, isVisible: $0.isVisible, opacity: $0.opacity)
         }
+        if scene.globalExclusions != nil {
+            transitionFromGlobalExclusions = previousGlobalExclusions
+        }
         transitionStyle = scene.transition
         transitionProgress = 0
         apply(scene)
+        blackoutOpacity = 1
         isBlackout = false
         let steps = max(1, Int((transitionDuration * 30).rounded()))
         for step in 1...steps {
@@ -660,6 +753,7 @@ final class ProjectStore: ObservableObject {
                 self.transitionProgress = Double(step) / Double(steps)
                 if step == steps {
                     self.transitionFrom = []
+                    self.transitionFromGlobalExclusions = nil
                     self.transitionStyle = .cut
                     self.transitionProgress = 1
                     self.statusMessage = "Took \(scene.name)"
@@ -670,6 +764,9 @@ final class ProjectStore: ObservableObject {
     }
 
     private func apply(_ scene: ProjectionScene) {
+        if let globalExclusions = scene.globalExclusions {
+            document.globalExclusions = globalExclusions
+        }
         for state in scene.surfaceStates {
             updateSurface(state.surfaceID) { surface in
                 surface.sourceID = state.sourceID
@@ -768,7 +865,7 @@ final class ProjectStore: ObservableObject {
             let target = selectedSurfaceID ?? surfacesForSelectedOutput.first?.id
             if let target {
                 updateSurface(target) { $0.sourceID = source.id; $0.isVisible = true }
-                isBlackout = false
+                setBlackout(false)
                 selectedMediaID = source.id
                 statusMessage = "Triggered \(source.name)"
                 return true
@@ -833,6 +930,9 @@ final class ProjectStore: ObservableObject {
             var loaded = try JSONDecoder().decode(ProjectDocument.self, from: Data(contentsOf: url))
             loaded.sanitize()
             cancelCueAdvance()
+            cancelBlackoutFade()
+            transitionWork?.cancel()
+            transitionGeneration &+= 1
             isLoading = true
             document = loaded
             isLoading = false
@@ -840,6 +940,12 @@ final class ProjectStore: ObservableObject {
             selectedSurfaceID = surfacesForSelectedOutput.first?.id ?? document.surfaces.first?.id
             cueIndex = -1
             previewSceneID = nil
+            transitionFrom = []
+            transitionFromGlobalExclusions = nil
+            transitionStyle = .cut
+            transitionProgress = 1
+            transitionOverlay = 1
+            blackoutOpacity = isBlackout ? 0 : 1
             currentProjectURL = url
             statusMessage = "Opened \(url.lastPathComponent)"
         } catch { statusMessage = "Could not open project: \(error.localizedDescription)" }
@@ -847,6 +953,9 @@ final class ProjectStore: ObservableObject {
 
     func newProject() {
         cancelCueAdvance()
+        cancelBlackoutFade()
+        transitionWork?.cancel()
+        transitionGeneration &+= 1
         document = ProjectDocument()
         selectedOutputID = ProjectionOutput.mainID
         selectedSurfaceID = document.surfaces.first?.id
@@ -854,6 +963,10 @@ final class ProjectStore: ObservableObject {
         cueIndex = -1
         previewSceneID = nil
         isBlackout = true
+        blackoutOpacity = 0
+        transitionFrom = []
+        transitionFromGlobalExclusions = nil
+        transitionStyle = .cut
         isFrozen = false
         calibrationPattern = .off
         statusMessage = "New project"

@@ -145,7 +145,7 @@ fragment float4 map_fragment(MapVertex input [[stage_in]],
     if (alpha <= 0.001) discard_fragment();
 
     int pattern = int(u[10]);
-    int colorCorrectionStart = 16 + 32 * 38;
+    int colorCorrectionStart = 16 + 48 * 38;
     int backgroundStart = colorCorrectionStart + 4;
     int transitionStart = colorCorrectionStart + 8;
     int calibrationStart = transitionStart + 12;

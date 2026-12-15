@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#101834"/>
+      <stop offset="0.55" stop-color="#142749"/>
+      <stop offset="1" stop-color="#0b172d"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="50%" cy="45%" r="54%">
+      <stop offset="0" stop-color="#f6bd61" stop-opacity="0.26"/>
+      <stop offset="0.43" stop-color="#7ccde5" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#5ab4d8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fff0b9"/>
+      <stop offset="0.34" stop-color="#f4c66f"/>
+      <stop offset="1" stop-color="#cf8738"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6c76d" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#75d4f2" stop-opacity="0.04"/>
+    </linearGradient>
+    <clipPath id="rounded">
+      <rect x="0" y="0" width="1024" height="1024" rx="220"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#rounded)">
+    <rect width="1024" height="1024" fill="url(#background)"/>
+    <rect width="1024" height="1024" fill="url(#halo)"/>
+
+    <!-- A quiet projection plane grounds the cross in the mapping theme. -->
+    <path d="M434 702 L230 906 H794 L590 702 Z" fill="url(#beam)"/>
+    <g fill="none" stroke="#8ddbf0" stroke-linecap="round" opacity="0.23">
+      <path d="M512 742 V884" stroke-width="3"/>
+      <path d="M454 760 L404 884" stroke-width="2"/>
+      <path d="M570 760 L620 884" stroke-width="2"/>
+      <path d="M365 788 L308 884" stroke-width="2"/>
+      <path d="M659 788 L716 884" stroke-width="2"/>
+      <path d="M273 856 H751" stroke-width="2"/>
+      <path d="M249 883 H775" stroke-width="2"/>
+    </g>
+
+    <!-- Subtle registration corners echo a mapped projection canvas. -->
+    <g fill="none" stroke="#86cfe8" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" opacity="0.62">
+      <path d="M258 330 V274 H314"/>
+      <path d="M710 274 H766 V330"/>
+      <path d="M258 694 V750 H314"/>
+      <path d="M710 750 H766 V694"/>
+    </g>
+
+    <circle cx="512" cy="456" r="246" fill="url(#halo)"/>
+    <path d="M474 214 H550 Q568 214 568 232 V392 H680 Q700 392 700 412 V458 Q700 478 680 478 H568 V770 Q568 790 548 790 H476 Q456 790 456 770 V478 H344 Q324 478 324 458 V412 Q324 392 344 392 H456 V232 Q456 214 474 214 Z"
+          transform="translate(0 14)" fill="#060d1b" opacity="0.45"/>
+    <path d="M474 214 H550 Q568 214 568 232 V392 H680 Q700 392 700 412 V458 Q700 478 680 478 H568 V770 Q568 790 548 790 H476 Q456 790 456 770 V478 H344 Q324 478 324 458 V412 Q324 392 344 392 H456 V232 Q456 214 474 214 Z"
+          fill="url(#gold)" stroke="#ffe8aa" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M482 240 V384 M350 418 H444" fill="none" stroke="#fff5d2" stroke-width="9" stroke-linecap="round" opacity="0.58"/>
+
+    <rect x="26" y="26" width="972" height="972" rx="198" fill="none" stroke="#b7d9f2" stroke-opacity="0.12" stroke-width="4"/>
+  </g>
+</svg>

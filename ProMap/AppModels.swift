@@ -330,6 +330,8 @@ struct ProjectionScene: Codable, Identifiable, Equatable {
     var name: String
     var triggerToken: String = UUID().uuidString.lowercased()
     var surfaceStates: [SurfaceSceneState]
+    // Optional to preserve the legacy behavior of scenes saved before exclusion zones were scene-scoped.
+    var globalExclusions: [MappingMask]? = nil
     var transition: TransitionStyle = .dissolve
     var wipeDirection: WipeDirection = .leftToRight
     var dipColor: CodableColor = .black
@@ -339,7 +341,7 @@ struct ProjectionScene: Codable, Identifiable, Equatable {
 
 extension ProjectionScene {
     private enum CodingKeys: String, CodingKey {
-        case id, name, triggerToken, surfaceStates, transition, wipeDirection, dipColor, duration, notes
+        case id, name, triggerToken, surfaceStates, globalExclusions, transition, wipeDirection, dipColor, duration, notes
     }
 
     init(from decoder: Decoder) throws {
@@ -348,11 +350,65 @@ extension ProjectionScene {
         name = try values.decode(String.self, forKey: .name)
         triggerToken = try values.decodeIfPresent(String.self, forKey: .triggerToken) ?? UUID().uuidString.lowercased()
         surfaceStates = try values.decode([SurfaceSceneState].self, forKey: .surfaceStates)
+        globalExclusions = try values.decodeIfPresent([MappingMask].self, forKey: .globalExclusions)
         transition = try values.decodeIfPresent(TransitionStyle.self, forKey: .transition) ?? .dissolve
         wipeDirection = try values.decodeIfPresent(WipeDirection.self, forKey: .wipeDirection) ?? .leftToRight
         dipColor = try values.decodeIfPresent(CodableColor.self, forKey: .dipColor) ?? .black
         duration = try values.decodeIfPresent(Double.self, forKey: .duration) ?? 0.5
         notes = try values.decodeIfPresent(String.self, forKey: .notes) ?? ""
+    }
+}
+
+enum SceneExclusionTransition {
+    static func blend(from oldMasks: [MappingMask], to newMasks: [MappingMask], progress: Double) -> [MappingMask] {
+        let amount = min(max(progress.isFinite ? progress : 1, 0), 1)
+        var blended: [MappingMask] = []
+        var matchedIDs = Set<UUID>()
+
+        for oldMask in oldMasks {
+            guard let newMask = newMasks.first(where: { $0.id == oldMask.id }) else {
+                if let fading = faded(oldMask, by: 1 - amount) { blended.append(fading) }
+                continue
+            }
+            matchedIDs.insert(oldMask.id)
+
+            guard oldMask.points.count == newMask.points.count,
+                  oldMask.role == newMask.role,
+                  oldMask.operation == newMask.operation,
+                  oldMask.isInverted == newMask.isInverted else {
+                if let fading = faded(oldMask, by: 1 - amount) { blended.append(fading) }
+                if let fading = faded(newMask, by: amount) { blended.append(fading) }
+                continue
+            }
+
+            var mask = newMask
+            mask.points = zip(oldMask.points, newMask.points).map { oldPoint, newPoint in
+                MappingPoint(oldPoint.x + (newPoint.x - oldPoint.x) * amount,
+                             oldPoint.y + (newPoint.y - oldPoint.y) * amount)
+            }
+            mask.feather = oldMask.feather + (newMask.feather - oldMask.feather) * amount
+            mask.expansion = oldMask.expansion + (newMask.expansion - oldMask.expansion) * amount
+            let oldStrength = oldMask.isEnabled ? oldMask.strength : 0
+            let newStrength = newMask.isEnabled ? newMask.strength : 0
+            mask.strength = oldStrength + (newStrength - oldStrength) * amount
+            mask.isEnabled = mask.strength > 0.0001
+            if mask.isEnabled { blended.append(mask) }
+        }
+
+        for newMask in newMasks where !matchedIDs.contains(newMask.id) {
+            if let fading = faded(newMask, by: amount) { blended.append(fading) }
+        }
+
+        return blended
+    }
+
+    private static func faded(_ mask: MappingMask, by amount: Double) -> MappingMask? {
+        let strength = (mask.isEnabled ? mask.strength : 0) * amount
+        guard strength > 0.0001 else { return nil }
+        var result = mask
+        result.strength = strength
+        result.isEnabled = true
+        return result
     }
 }
 
@@ -409,6 +465,7 @@ struct ProMapSettings: Codable, Equatable {
     var outputRenderScale: Double = 0.75
     var previewRenderScale: Double = 0.5
     var defaultTransitionDuration: Double = 0.5
+    var blackoutFadeDuration: Double = 0.5
     var calibrationOutlineBrightness: Double = 0.85
     var calibrationOutlineThickness: Double = 0.008
     var blackoutOnLaunch: Bool = true
@@ -430,7 +487,7 @@ struct ProMapSettings: Codable, Equatable {
 extension ProMapSettings {
     private enum CodingKeys: String, CodingKey {
         case outputFrameRate, previewFrameRate, outputRenderScale, previewRenderScale
-        case defaultTransitionDuration, calibrationOutlineBrightness, calibrationOutlineThickness
+        case defaultTransitionDuration, blackoutFadeDuration, calibrationOutlineBrightness, calibrationOutlineThickness
         case blackoutOnLaunch, autoReconnectDisplays, operatorMode
         case mappingLocked, autosaveSeconds, ndiEnabled, ndiBandwidth, ndiExtraIPs
         case ndiFallback, ndiFallbackMediaID, httpEnabled, httpPort, httpBindAddress, httpToken
@@ -443,6 +500,7 @@ extension ProMapSettings {
         outputRenderScale = try values.decodeIfPresent(Double.self, forKey: .outputRenderScale) ?? 0.75
         previewRenderScale = try values.decodeIfPresent(Double.self, forKey: .previewRenderScale) ?? 0.5
         defaultTransitionDuration = try values.decodeIfPresent(Double.self, forKey: .defaultTransitionDuration) ?? 0.5
+        blackoutFadeDuration = try values.decodeIfPresent(Double.self, forKey: .blackoutFadeDuration) ?? 0.5
         calibrationOutlineBrightness = try values.decodeIfPresent(Double.self, forKey: .calibrationOutlineBrightness) ?? 0.85
         calibrationOutlineThickness = try values.decodeIfPresent(Double.self, forKey: .calibrationOutlineThickness) ?? 0.008
         blackoutOnLaunch = try values.decodeIfPresent(Bool.self, forKey: .blackoutOnLaunch) ?? true
@@ -493,19 +551,12 @@ struct ProjectDocument: Codable, Equatable {
             value.sanitize()
             return value
         }
-        globalExclusions = Array(globalExclusions.prefix(16)).map { mask in
-            var value = mask
-            value.points = Array(value.points.prefix(16)).map { $0.clamped() }
-            value.feather = min(max(value.feather.isFinite ? value.feather : 0, 0), 0.1)
-            value.expansion = min(max(value.expansion.isFinite ? value.expansion : 0, -0.05), 0.05)
-            value.strength = min(max(value.strength.isFinite ? value.strength : 1, 0), 1)
-            value.role = .output
-            return value
-        }
+        globalExclusions = Self.sanitizedGlobalExclusions(globalExclusions)
         media = Array(media.prefix(256))
         scenes = Array(scenes.prefix(128)).map { scene in
             var value = scene
             value.duration = min(max(value.duration.isFinite ? value.duration : 0.5, 0), 10)
+            value.globalExclusions = value.globalExclusions.map(Self.sanitizedGlobalExclusions)
             return value
         }
         cues = Array(cues.prefix(256)).map { cue in
@@ -524,8 +575,21 @@ struct ProjectDocument: Codable, Equatable {
         settings.previewRenderScale = min(max(settings.previewRenderScale.isFinite ? settings.previewRenderScale : 0.5, 0.25), 1)
         settings.autosaveSeconds = min(max(settings.autosaveSeconds, 600), 7_200)
         settings.defaultTransitionDuration = min(max(settings.defaultTransitionDuration.isFinite ? settings.defaultTransitionDuration : 0.5, 0), 10)
+        settings.blackoutFadeDuration = min(max(settings.blackoutFadeDuration.isFinite ? settings.blackoutFadeDuration : 0.5, 0), 10)
         settings.calibrationOutlineBrightness = min(max(settings.calibrationOutlineBrightness.isFinite ? settings.calibrationOutlineBrightness : 0.85, 0), 1)
         settings.calibrationOutlineThickness = min(max(settings.calibrationOutlineThickness.isFinite ? settings.calibrationOutlineThickness : 0.008, 0.001), 0.05)
         settings.httpPort = max(settings.httpPort, 1024)
+    }
+
+    private static func sanitizedGlobalExclusions(_ masks: [MappingMask]) -> [MappingMask] {
+        Array(masks.prefix(16)).map { mask in
+            var value = mask
+            value.points = Array(value.points.prefix(16)).map { $0.clamped() }
+            value.feather = min(max(value.feather.isFinite ? value.feather : 0, 0), 0.1)
+            value.expansion = min(max(value.expansion.isFinite ? value.expansion : 0, -0.05), 0.05)
+            value.strength = min(max(value.strength.isFinite ? value.strength : 1, 0), 1)
+            value.role = .output
+            return value
+        }
     }
 }

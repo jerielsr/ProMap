@@ -310,7 +310,7 @@ final class ExternalControlServer: ObservableObject {
            let surfaceID = UUID(uuidString: parts[2]), let sourceID = UUID(uuidString: parts[4]),
            project.document.media.contains(where: { $0.id == sourceID }) {
             project.updateSurface(surfaceID) { $0.sourceID = sourceID; $0.isVisible = true }
-            project.isBlackout = false
+            project.setBlackout(false)
             return Self.json(status: 200, ["ok": true])
         }
         if parts.count == 4, parts[0] == "api", parts[1] == "scene", parts[3] == "take",

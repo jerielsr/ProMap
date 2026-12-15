@@ -2,7 +2,87 @@ import Combine
 import Darwin
 import Foundation
 import Metal
+import OSLog
 import QuartzCore
+
+final class AppEventLog {
+    static let shared = AppEventLog()
+
+    private let lock = NSLock()
+    private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "org.promap.app", category: "events")
+    private let maximumEntries = 300
+    private let maximumFileBytes = 1_048_576
+    private var entries: [String] = []
+    private let fileURL: URL?
+
+    private init() {
+        let supportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ProMap", isDirectory: true)
+            .appendingPathComponent("Logs", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            let url = supportDirectory.appendingPathComponent("ProMap.log")
+            if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+               (attributes[.size] as? NSNumber)?.intValue ?? 0 > maximumFileBytes {
+                try Data().write(to: url, options: .atomic)
+            }
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try Data().write(to: url, options: .atomic)
+            }
+            fileURL = url
+            if let data = try? Data(contentsOf: url),
+               let contents = String(data: data, encoding: .utf8) {
+                entries = Array(contents.split(separator: "\n").map(String.init).suffix(maximumEntries))
+            }
+        } catch {
+            fileURL = nil
+            logger.error("Could not create diagnostic log file: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    var logFilePath: String? { fileURL?.path }
+
+    func record(_ category: String, _ message: String) {
+        let safeMessage = message.replacingOccurrences(of: "\n", with: " ")
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        let entry = "\(timestamp) [\(category)] \(safeMessage)"
+
+        lock.lock()
+        entries.append(entry)
+        if entries.count > maximumEntries { entries.removeFirst(entries.count - maximumEntries) }
+        appendToFile(entry)
+        lock.unlock()
+
+        logger.info("[\(category, privacy: .public)] \(safeMessage, privacy: .public)")
+    }
+
+    func recentEntries(limit: Int = 120) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(entries.suffix(max(0, limit)))
+    }
+
+    func latestEntry(containing text: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.last(where: { $0.localizedCaseInsensitiveContains(text) })
+    }
+
+    private func appendToFile(_ entry: String) {
+        guard let fileURL else { return }
+        let line = Data((entry + "\n").utf8)
+        let currentSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        if currentSize + line.count > maximumFileBytes {
+            let retained = entries.suffix(150).joined(separator: "\n") + "\n"
+            try? Data(retained.utf8).write(to: fileURL, options: .atomic)
+            return
+        }
+        guard let handle = try? FileHandle(forWritingTo: fileURL) else { return }
+        handle.seekToEndOfFile()
+        handle.write(line)
+        try? handle.close()
+    }
+}
 
 final class RenderDiagnostics: ObservableObject {
     static let shared = RenderDiagnostics()

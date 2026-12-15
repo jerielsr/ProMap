@@ -60,6 +60,14 @@ final class ProMapAppModel: ObservableObject {
                 self.synchronize(self.project.document)
             }
             .store(in: &cancellables)
+        ndi.$sources
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.synchronize(self.project.document)
+            }
+            .store(in: &cancellables)
         ndi.$hasVideoFrame
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -74,7 +82,8 @@ final class ProMapAppModel: ObservableObject {
         guard !started else { return }
         started = true
         RenderDiagnostics.shared.startSystemSampling()
-        project.isBlackout = project.document.settings.blackoutOnLaunch
+        project.configureInitialBlackout()
+        AppEventLog.shared.record("App", "Started; blackout on launch=\(project.document.settings.blackoutOnLaunch), output blackout=\(project.isBlackout), displays=\(project.physicalDisplays.map(\.name).joined(separator: ", "))")
         synchronize(project.document)
     }
 
@@ -110,10 +119,14 @@ final class ProMapAppModel: ObservableObject {
         }
         mediaDeck.setActive(activeMediaIDs, previewIDs: previewIDs)
         if document.settings.ndiEnabled, let asset = activeNDIAsset {
-            let key = "\(asset.path)|\(asset.ndiURL)|\(document.settings.ndiBandwidth)|\(document.settings.ndiExtraIPs)"
+            // A saved URL can go stale when an NDI sender restarts and is
+            // advertised on a new port. Prefer the URL in the latest finder
+            // result for this exact source name, then reconnect the receiver.
+            let connectionURL = ndi.sources.first(where: { $0.name == asset.path })?.url ?? asset.ndiURL
+            let key = "\(asset.path)|\(connectionURL)|\(document.settings.ndiBandwidth)|\(document.settings.ndiExtraIPs)"
             if key != lastNDIKey {
                 lastNDIKey = key
-                ndi.connect(name: asset.path, url: asset.ndiURL,
+                ndi.connect(name: asset.path, url: connectionURL,
                             highestBandwidth: document.settings.ndiBandwidth == "Highest quality")
             }
         } else {
