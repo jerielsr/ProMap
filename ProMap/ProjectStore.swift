@@ -94,8 +94,23 @@ final class ProjectStore: ObservableObject {
         document.surfaces.filter { $0.outputID == selectedOutputID }
     }
 
+    var canDuplicateSelectedOutputForStacking: Bool {
+        guard document.outputs.count < 8 else { return false }
+        let surfaceCount = max(surfacesForSelectedOutput.count, 1)
+        return document.surfaces.count + surfaceCount <= 64
+    }
+
     func selectOutput(_ id: UUID) {
         selectedOutputID = id
+        if !surfacesForSelectedOutput.contains(where: { $0.id == selectedSurfaceID }) {
+            selectedSurfaceID = surfacesForSelectedOutput.first?.id
+        }
+    }
+
+    private func normalizeOutputSelection() {
+        if !document.outputs.contains(where: { $0.id == selectedOutputID }) {
+            selectedOutputID = document.outputs.first?.id ?? ProjectionOutput.mainID
+        }
         if !surfacesForSelectedOutput.contains(where: { $0.id == selectedSurfaceID }) {
             selectedSurfaceID = surfacesForSelectedOutput.first?.id
         }
@@ -529,6 +544,7 @@ final class ProjectStore: ObservableObject {
         isApplyingHistory = true
         document = previous
         isApplyingHistory = false
+        normalizeOutputSelection()
         lastHistoryChange = .distantPast
         updateHistoryAvailability()
         statusMessage = "Undid the last project change"
@@ -540,6 +556,7 @@ final class ProjectStore: ObservableObject {
         isApplyingHistory = true
         document = next
         isApplyingHistory = false
+        normalizeOutputSelection()
         lastHistoryChange = .distantPast
         updateHistoryAvailability()
         statusMessage = "Redid the last project change"
@@ -552,6 +569,92 @@ final class ProjectStore: ObservableObject {
         let surface = ProjectionSurface(name: "Surface 1", outputID: output.id)
         document.surfaces.append(surface)
         selectedSurfaceID = surface.id
+    }
+
+    func duplicateOutputForStacking(_ id: UUID) {
+        guard let sourceOutput = document.outputs.first(where: { $0.id == id }) else { return }
+        let sourceSurfaces = document.surfaces.filter { $0.outputID == id }
+        let surfaceCount = max(sourceSurfaces.count, 1)
+        guard document.outputs.count < 8 else {
+            statusMessage = "A project can contain up to 8 outputs"
+            return
+        }
+        guard document.surfaces.count + surfaceCount <= 64 else {
+            statusMessage = "Not enough surface capacity to duplicate this output"
+            return
+        }
+
+        var updatedDocument = document
+        let existingNames = Set(updatedDocument.outputs.map { $0.name.lowercased() })
+        let baseName = "\(sourceOutput.name) Stack"
+        var outputName = baseName
+        var suffix = 2
+        while existingNames.contains(outputName.lowercased()) {
+            outputName = "\(baseName) \(suffix)"
+            suffix += 1
+        }
+
+        var stackedOutput = sourceOutput
+        stackedOutput.id = UUID()
+        stackedOutput.name = outputName
+        stackedOutput.displayID = nil
+        stackedOutput.isEnabled = false
+
+        let stackedSurfaces: [ProjectionSurface]
+        if sourceSurfaces.isEmpty {
+            stackedSurfaces = [ProjectionSurface(name: "Surface 1", outputID: stackedOutput.id)]
+        } else {
+            stackedSurfaces = sourceSurfaces.map { original in
+                var copy = original
+                copy.id = UUID()
+                copy.name += " Stack"
+                copy.outputID = stackedOutput.id
+                copy.triggerToken = UUID().uuidString.lowercased()
+                copy.isLocked = false
+                copy.masks = original.masks.map { mask in
+                    var copy = mask
+                    copy.id = UUID()
+                    copy.triggerToken = UUID().uuidString.lowercased()
+                    return copy
+                }
+                return copy
+            }
+        }
+
+        updatedDocument.outputs.append(stackedOutput)
+        updatedDocument.surfaces.append(contentsOf: stackedSurfaces)
+
+        // Keep existing scenes and cues in step with the original output's source/visibility state.
+        for sceneIndex in updatedDocument.scenes.indices {
+            for pair in zip(sourceSurfaces, stackedSurfaces) {
+                let original = pair.0
+                let copy = pair.1
+                let sourceState = updatedDocument.scenes[sceneIndex].surfaceStates.first {
+                    $0.surfaceID == original.id
+                }
+                let sourceID: UUID?
+                let isVisible: Bool
+                let opacity: Double
+                if let sourceState {
+                    sourceID = sourceState.sourceID
+                    isVisible = sourceState.isVisible
+                    opacity = sourceState.opacity
+                } else {
+                    sourceID = original.sourceID
+                    isVisible = original.isVisible
+                    opacity = original.opacity
+                }
+                updatedDocument.scenes[sceneIndex].surfaceStates.append(
+                    SurfaceSceneState(surfaceID: copy.id, sourceID: sourceID,
+                                      isVisible: isVisible, opacity: opacity)
+                )
+            }
+        }
+
+        document = updatedDocument
+        selectedOutputID = stackedOutput.id
+        selectedSurfaceID = stackedSurfaces.first?.id
+        statusMessage = "Created disabled stack output: \(stackedOutput.name)"
     }
 
     func removeOutput(_ id: UUID) {

@@ -134,7 +134,8 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
         let frameUniformBuffer = uniformBuffers[nextUniformBufferIndex]
         nextUniformBufferIndex = (nextUniformBufferIndex + 1) % uniformBuffers.count
         let currentOutput = project.document.outputs.first(where: { $0.id == outputID })
-        if let output = currentOutput, output.isEnabled {
+        let canRenderOutput = currentOutput.map { $0.isEnabled || isPreview } ?? false
+        if let output = currentOutput, canRenderOutput {
             let blackoutLevel = isPreview && project.previewSceneID != nil ? 1 : project.blackoutOpacity
             pass.colorAttachments[0].clearColor = MTLClearColorMake(
                 output.background.red * blackoutLevel,
@@ -168,7 +169,7 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
             globalExclusions = project.document.globalExclusions
         }
         if (!project.isBlackout || project.blackoutOpacity > 0.0001 || previewScene != nil),
-           let output = currentOutput, output.isEnabled {
+           let output = currentOutput, canRenderOutput {
             let documentSurfaces = project.document.surfaces.filter { $0.outputID == outputID }
             if let previewScene {
                 let states = Dictionary(uniqueKeysWithValues: previewScene.surfaceStates.map { ($0.surfaceID, $0) })

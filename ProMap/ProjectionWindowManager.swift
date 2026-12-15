@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor
@@ -13,11 +14,21 @@ final class ProjectionWindowManager: ObservableObject {
     private var displayIDBeforeDisconnect: [UUID: String] = [:]
     private var displayObserver: NSObjectProtocol?
     private var displayChangeWork: DispatchWorkItem?
+    private var documentCancellable: AnyCancellable?
 
     init(project: ProjectStore, deck: MediaDeck, ndi: NDIController) {
         self.project = project
         self.deck = deck
         self.ndi = ndi
+        documentCancellable = project.$document
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] document in
+                guard let self else { return }
+                let enabledOutputIDs = Set(document.outputs.filter(\.isEnabled).map(\.id))
+                for outputID in self.openOutputIDs.subtracting(enabledOutputIDs) {
+                    self.closeOutput(outputID)
+                }
+            }
         displayObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,

@@ -61,6 +61,9 @@ struct NDISourceChoice: Identifiable, Equatable {
 }
 
 final class NDIController: ObservableObject {
+    private static let maximumFramePoolBytes: UInt64 = 512 * 1_024 * 1_024
+    private static let maximumFramePoolBuffers = 8
+
     @Published private(set) var status = "NDI is disabled"
     @Published private(set) var sources: [NDISourceChoice] = []
     @Published private(set) var isConnected = false
@@ -86,7 +89,8 @@ final class NDIController: ObservableObject {
     private let frameLock = NSLock()
     private let receiverGenerationLock = NSLock()
     private let previewGenerationLock = NSLock()
-    private let previewCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let previewImageUpdateLock = NSLock()
+    private let previewCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private var finder: UnsafeMutableRawPointer?
     private var discoveryTimer: DispatchSourceTimer?
     private var discoveryGeneration = 0
@@ -103,9 +107,15 @@ final class NDIController: ObservableObject {
     private var currentHighestBandwidth = true
     private var currentPreviewHighestBandwidth = true
     private var reconnectAfterNetworkAccess = false
+    private var pendingPreviewImage: CGImage?
+    private var pendingPreviewResolution: String?
+    private var pendingPreviewSourceName: String?
+    private var pendingPreviewGeneration: Int?
+    private var previewImageUpdateScheduled = false
     private var latestFrame: CVPixelBuffer?
     private var pixelBufferPool: CVPixelBufferPool?
     private var pixelBufferPoolDimensions: (width: Int32, height: Int32)?
+    private var pixelBufferPoolAllocationThreshold = 0
     private var lastFrameTime = Date.distantPast
 
     var estimatedFrameBufferBytes: UInt64 {
@@ -341,6 +351,7 @@ final class NDIController: ObservableObject {
 
         currentPreviewHighestBandwidth = highestBandwidth
         let generation = advancePreviewGeneration()
+        clearPendingPreviewImage()
         previewSource = source
         previewStatus = "Connecting to \(source.name)…"
         previewResolution = "—"
@@ -411,6 +422,7 @@ final class NDIController: ObservableObject {
 
     func stopPreview() {
         _ = advancePreviewGeneration()
+        clearPendingPreviewImage()
         previewSource = nil
         previewStatus = "Choose an NDI source to preview"
         previewResolution = "—"
@@ -553,6 +565,7 @@ final class NDIController: ObservableObject {
         var capturedVideoFrames = 0
         var convertedVideoFrames = 0
         var conversionFailures = 0
+        var poolExhaustions = 0
         var lastCaptureResult: Int32 = 0
         var didLogFirstFrame = false
         var lastLoggedStatus: String?
@@ -562,32 +575,44 @@ final class NDIController: ObservableObject {
             let result = ProMapNDIReceiverCapture(receiver, &video, &handle, 100)
             lastCaptureResult = result
             if result == 1, let handle {
-                capturedVideoFrames += 1
-                if isReceiverGenerationCurrent(generation),
-                   let pixelBuffer = copyVideoFrame(video, into: &pixelBufferPool, dimensions: &pixelBufferPoolDimensions) {
-                    convertedVideoFrames += 1
-                    if !didLogFirstFrame {
-                        didLogFirstFrame = true
-                        AppEventLog.shared.record("NDI", "Program receiver decoded first frame for \(sourceName): \(video.width)x\(video.height), stride=\(video.stride), FourCC=0x\(String(video.fourCC, radix: 16)), alpha=\(video.hasAlpha)")
+                autoreleasepool {
+                    capturedVideoFrames += 1
+                    if isReceiverGenerationCurrent(generation) {
+                        var poolExhausted = false
+                        if let pixelBuffer = copyVideoFrame(video, into: &pixelBufferPool,
+                                                            dimensions: &pixelBufferPoolDimensions,
+                                                            allocationThreshold: &pixelBufferPoolAllocationThreshold,
+                                                            poolExhausted: &poolExhausted) {
+                            convertedVideoFrames += 1
+                            if !didLogFirstFrame {
+                                didLogFirstFrame = true
+                                AppEventLog.shared.record("NDI", "Program receiver decoded first frame for \(sourceName): \(video.width)x\(video.height), stride=\(video.stride), FourCC=0x\(String(video.fourCC, radix: 16)), alpha=\(video.hasAlpha)")
+                            }
+                            frameLock.lock()
+                            latestFrame = pixelBuffer
+                            lastFrameTime = Date()
+                            frameLock.unlock()
+                            noConnectionSince = nil
+                            currentRetryAttempt = 0
+                            let fps = video.frameRateDenominator > 0
+                                ? Double(video.frameRateNumerator) / Double(video.frameRateDenominator) : 0
+                            latestResolution = "\(video.width) × \(video.height)"
+                            latestFrameRate = fps > 0 ? String(format: "%.2f fps", fps) : "—"
+                            latestHasAlpha = video.hasAlpha
+                        } else if poolExhausted {
+                            poolExhaustions += 1
+                            if poolExhaustions == 1 || poolExhaustions.isMultiple(of: 120) {
+                                AppEventLog.shared.record("NDI", "Program receiver dropped frame: bounded pixel-buffer pool is full (\(poolExhaustions) drops); input=\(video.width)x\(video.height)")
+                            }
+                        } else {
+                            conversionFailures += 1
+                            if conversionFailures == 1 || conversionFailures.isMultiple(of: 120) {
+                                AppEventLog.shared.record("NDI", "Program receiver frame conversion failed for \(sourceName); failures=\(conversionFailures), input=\(video.width)x\(video.height), stride=\(video.stride), data present=\(video.data != nil)")
+                            }
+                        }
                     }
-                    frameLock.lock()
-                    latestFrame = pixelBuffer
-                    lastFrameTime = Date()
-                    frameLock.unlock()
-                    noConnectionSince = nil
-                    currentRetryAttempt = 0
-                    let fps = video.frameRateDenominator > 0
-                        ? Double(video.frameRateNumerator) / Double(video.frameRateDenominator) : 0
-                    latestResolution = "\(video.width) × \(video.height)"
-                    latestFrameRate = fps > 0 ? String(format: "%.2f fps", fps) : "—"
-                    latestHasAlpha = video.hasAlpha
-                } else {
-                    conversionFailures += 1
-                    if conversionFailures == 1 || conversionFailures.isMultiple(of: 120) {
-                        AppEventLog.shared.record("NDI", "Program receiver frame conversion failed for \(sourceName); failures=\(conversionFailures), input=\(video.width)x\(video.height), stride=\(video.stride), data present=\(video.data != nil)")
-                    }
+                    ProMapNDIReceiverFreeFrame(receiver, handle)
                 }
-                ProMapNDIReceiverFreeFrame(receiver, handle)
             }
             guard isReceiverGenerationCurrent(generation) else { break }
 
@@ -622,7 +647,7 @@ final class NDIController: ObservableObject {
             let displayedResolution = hasFrame ? latestResolution : "—"
             let displayedFrameRate = hasFrame ? latestFrameRate : "—"
             let displayedHasAlpha = hasFrame && latestHasAlpha
-            let diagnostics = "connections \(connectionCount) · video \(capturedVideoFrames) · converted \(convertedVideoFrames) · failures \(conversionFailures) · last result \(lastCaptureResult)"
+            let diagnostics = "connections \(connectionCount) · video \(capturedVideoFrames) · converted \(convertedVideoFrames) · pool drops \(poolExhaustions) · failures \(conversionFailures) · last result \(lastCaptureResult)"
             if status != lastLoggedStatus {
                 lastLoggedStatus = status
                 AppEventLog.shared.record("NDI", "Program receiver state: \(status); connections=\(connectionCount), captured=\(capturedVideoFrames), converted=\(convertedVideoFrames), failures=\(conversionFailures), capture result=\(lastCaptureResult)")
@@ -678,6 +703,7 @@ final class NDIController: ObservableObject {
                                     retryAttempt: Int) {
         var previewPool: CVPixelBufferPool?
         var previewPoolDimensions: (width: Int32, height: Int32)?
+        var previewPoolAllocationThreshold = 0
         var latestFrameTime = Date.distantPast
         var noConnectionSince: Date?
         var shouldRetryReceiver = false
@@ -688,6 +714,7 @@ final class NDIController: ObservableObject {
         var capturedVideoFrames = 0
         var convertedVideoFrames = 0
         var conversionFailures = 0
+        var poolExhaustions = 0
         var lastCaptureResult: Int32 = 0
         var didLogFirstFrame = false
         var lastLoggedStatus: String?
@@ -698,38 +725,44 @@ final class NDIController: ObservableObject {
             let result = ProMapNDIReceiverCapture(receiver, &video, &handle, 100)
             lastCaptureResult = result
             if result == 1, let handle {
-                capturedVideoFrames += 1
-                if isPreviewGenerationCurrent(generation),
-                   let pixelBuffer = copyVideoFrame(video, into: &previewPool, dimensions: &previewPoolDimensions) {
-                    convertedVideoFrames += 1
-                    if !didLogFirstFrame {
-                        didLogFirstFrame = true
-                        AppEventLog.shared.record("NDI", "Thumbnail preview decoded first frame for \(source.name): \(video.width)x\(video.height), stride=\(video.stride), FourCC=0x\(String(video.fourCC, radix: 16)), alpha=\(video.hasAlpha)")
-                    }
-                    let now = Date()
-                    latestFrameTime = now
-                    noConnectionSince = nil
-                    currentRetryAttempt = 0
-                    latestResolution = "\(video.width) × \(video.height)"
-                    if now.timeIntervalSince(lastImageUpdate) >= 0.12,
-                       let image = makePreviewImage(from: pixelBuffer) {
-                        lastImageUpdate = now
-                        let displayedResolution = latestResolution
-                        DispatchQueue.main.async {
-                            guard self.isPreviewGenerationCurrent(generation) else { return }
-                            self.previewImage = image
-                            self.previewHasVideoFrame = true
-                            self.previewResolution = displayedResolution
-                            self.previewStatus = "Receiving live frames from \(source.name)"
+                autoreleasepool {
+                    capturedVideoFrames += 1
+                    if isPreviewGenerationCurrent(generation) {
+                        var poolExhausted = false
+                        if let pixelBuffer = copyVideoFrame(video, into: &previewPool,
+                                                            dimensions: &previewPoolDimensions,
+                                                            allocationThreshold: &previewPoolAllocationThreshold,
+                                                            poolExhausted: &poolExhausted) {
+                            convertedVideoFrames += 1
+                            if !didLogFirstFrame {
+                                didLogFirstFrame = true
+                                AppEventLog.shared.record("NDI", "Thumbnail preview decoded first frame for \(source.name): \(video.width)x\(video.height), stride=\(video.stride), FourCC=0x\(String(video.fourCC, radix: 16)), alpha=\(video.hasAlpha)")
+                            }
+                            let now = Date()
+                            latestFrameTime = now
+                            noConnectionSince = nil
+                            currentRetryAttempt = 0
+                            latestResolution = "\(video.width) × \(video.height)"
+                            if now.timeIntervalSince(lastImageUpdate) >= 0.12,
+                               let image = makePreviewImage(from: pixelBuffer) {
+                                lastImageUpdate = now
+                                enqueuePreviewImage(image, resolution: latestResolution,
+                                                    sourceName: source.name, generation: generation)
+                            }
+                        } else if poolExhausted {
+                            poolExhaustions += 1
+                            if poolExhaustions == 1 || poolExhaustions.isMultiple(of: 120) {
+                                AppEventLog.shared.record("NDI", "Thumbnail preview dropped frame: bounded pixel-buffer pool is full (\(poolExhaustions) drops); input=\(video.width)x\(video.height)")
+                            }
+                        } else {
+                            conversionFailures += 1
+                            if conversionFailures == 1 || conversionFailures.isMultiple(of: 120) {
+                                AppEventLog.shared.record("NDI", "Thumbnail preview frame conversion failed for \(source.name); failures=\(conversionFailures), input=\(video.width)x\(video.height), stride=\(video.stride), data present=\(video.data != nil)")
+                            }
                         }
                     }
-                } else {
-                    conversionFailures += 1
-                    if conversionFailures == 1 || conversionFailures.isMultiple(of: 120) {
-                        AppEventLog.shared.record("NDI", "Thumbnail preview frame conversion failed for \(source.name); failures=\(conversionFailures), input=\(video.width)x\(video.height), stride=\(video.stride), data present=\(video.data != nil)")
-                    }
+                    ProMapNDIReceiverFreeFrame(receiver, handle)
                 }
-                ProMapNDIReceiverFreeFrame(receiver, handle)
             }
 
             guard isPreviewGenerationCurrent(generation) else { break }
@@ -751,7 +784,7 @@ final class NDIController: ObservableObject {
             let status = frameIsFresh
                 ? "Receiving live frames from \(source.name)"
                 : (connected ? "Connected to \(source.name) · waiting for video" : "Connecting to \(source.name)…")
-            let diagnostics = "connections \(connectionCount) · video \(capturedVideoFrames) · converted \(convertedVideoFrames) · failures \(conversionFailures) · last result \(lastCaptureResult)"
+            let diagnostics = "connections \(connectionCount) · video \(capturedVideoFrames) · converted \(convertedVideoFrames) · pool drops \(poolExhaustions) · failures \(conversionFailures) · last result \(lastCaptureResult)"
             if status != lastLoggedStatus {
                 lastLoggedStatus = status
                 AppEventLog.shared.record("NDI", "Thumbnail preview state: \(status); connections=\(connectionCount), captured=\(capturedVideoFrames), converted=\(convertedVideoFrames), failures=\(conversionFailures), capture result=\(lastCaptureResult)")
@@ -772,6 +805,50 @@ final class NDIController: ObservableObject {
         }
     }
 
+    private func enqueuePreviewImage(_ image: CGImage, resolution: String,
+                                     sourceName: String, generation: Int) {
+        previewImageUpdateLock.lock()
+        pendingPreviewImage = image
+        pendingPreviewResolution = resolution
+        pendingPreviewSourceName = sourceName
+        pendingPreviewGeneration = generation
+        let shouldScheduleUpdate = !previewImageUpdateScheduled
+        if shouldScheduleUpdate { previewImageUpdateScheduled = true }
+        previewImageUpdateLock.unlock()
+
+        guard shouldScheduleUpdate else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.previewImageUpdateLock.lock()
+            let latestImage = self.pendingPreviewImage
+            let latestResolution = self.pendingPreviewResolution
+            let latestSourceName = self.pendingPreviewSourceName
+            let latestGeneration = self.pendingPreviewGeneration
+            self.pendingPreviewImage = nil
+            self.pendingPreviewResolution = nil
+            self.pendingPreviewSourceName = nil
+            self.pendingPreviewGeneration = nil
+            self.previewImageUpdateScheduled = false
+            self.previewImageUpdateLock.unlock()
+
+            guard let latestImage, let latestResolution, let latestSourceName, let latestGeneration,
+                  self.isPreviewGenerationCurrent(latestGeneration) else { return }
+            self.previewImage = latestImage
+            self.previewHasVideoFrame = true
+            self.previewResolution = latestResolution
+            self.previewStatus = "Receiving live frames from \(latestSourceName)"
+        }
+    }
+
+    private func clearPendingPreviewImage() {
+        previewImageUpdateLock.lock()
+        pendingPreviewImage = nil
+        pendingPreviewResolution = nil
+        pendingPreviewSourceName = nil
+        pendingPreviewGeneration = nil
+        previewImageUpdateLock.unlock()
+    }
+
     private func makePreviewImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
         let image = CIImage(cvPixelBuffer: pixelBuffer)
         let scale = min(CGFloat(1), min(CGFloat(640) / image.extent.width, CGFloat(360) / image.extent.height))
@@ -781,7 +858,10 @@ final class NDIController: ObservableObject {
 
     private func copyVideoFrame(_ frame: ProMapNDIVideoFrame,
                                 into pool: inout CVPixelBufferPool?,
-                                dimensions: inout (width: Int32, height: Int32)?) -> CVPixelBuffer? {
+                                dimensions: inout (width: Int32, height: Int32)?,
+                                allocationThreshold: inout Int,
+                                poolExhausted: inout Bool) -> CVPixelBuffer? {
+        poolExhausted = false
         guard frame.width > 0, frame.height > 0, frame.width <= 8192, frame.height <= 8192,
               frame.stride >= frame.width * 4, let data = frame.data else { return nil }
         if pool == nil || dimensions?.width != frame.width || dimensions?.height != frame.height {
@@ -796,15 +876,27 @@ final class NDIController: ObservableObject {
             guard CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attributes as CFDictionary, &newPool) == kCVReturnSuccess else {
                 pool = nil
                 dimensions = nil
+                allocationThreshold = 0
                 return nil
             }
             pool = newPool
             dimensions = (frame.width, frame.height)
+            let approximateFrameBytes = UInt64(frame.width) * UInt64(frame.height) * 4
+            let budgetBasedLimit = Int(Self.maximumFramePoolBytes / max(approximateFrameBytes, 1))
+            allocationThreshold = max(2, min(Self.maximumFramePoolBuffers, budgetBasedLimit))
         }
         var output: CVPixelBuffer?
-        guard let pool,
-              CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &output) == kCVReturnSuccess,
-              let output else { return nil }
+        guard let pool else { return nil }
+        let auxiliaryAttributes: [CFString: Any] = [
+            kCVPixelBufferPoolAllocationThresholdKey: allocationThreshold
+        ]
+        let result = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+            kCFAllocatorDefault, pool, auxiliaryAttributes as CFDictionary, &output
+        )
+        guard result == kCVReturnSuccess, let output else {
+            poolExhausted = result == kCVReturnWouldExceedAllocationThreshold
+            return nil
+        }
         CVPixelBufferLockBaseAddress(output, [])
         defer { CVPixelBufferUnlockBaseAddress(output, []) }
         guard let destination = CVPixelBufferGetBaseAddress(output) else { return nil }

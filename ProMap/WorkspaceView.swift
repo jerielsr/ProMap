@@ -525,6 +525,14 @@ private struct MappingWorkspacePanel: View {
                     Label("Surface", systemImage: "plus")
                 }
                 .buttonStyle(ToolbarButtonStyle(tint: ProMapPalette.accent))
+                Button {
+                    model.project.duplicateOutputForStacking(model.project.selectedOutputID)
+                } label: {
+                    Label("Stack", systemImage: "rectangle.stack.badge.plus")
+                }
+                .buttonStyle(ToolbarButtonStyle(tint: ProMapPalette.accent))
+                .help("Create a separate, disabled canvas with the same sources and independently editable mapping")
+                .disabled(!model.project.canDuplicateSelectedOutputForStacking)
             }
             .padding(.horizontal, 18).padding(.vertical, 13)
             Rectangle().fill(ProMapPalette.border).frame(height: 1)
@@ -2189,8 +2197,9 @@ private struct DiagnosticsWorkspacePanel: View {
                                detail: outputDetail("Metal command buffer timing"), symbol: "gauge.with.dots.needle.67percent")
                     MetricTile(title: "PROCESS CPU", value: metrics.processCPUPercent.map { String(format: "%.1f%%", $0) } ?? "Sampling…",
                                detail: "One CPU core = 100%", symbol: "cpu")
-                    MetricTile(title: "MEMORY", value: metrics.residentMemoryBytes.map { String(format: "%.0f MB", Double($0) / 1_048_576) } ?? "Sampling…",
-                               detail: "Resident process memory", symbol: "memorychip")
+                    MetricTile(title: "PHYS FOOTPRINT", value: metrics.physicalFootprintBytes.map { String(format: "%.0f MB", Double($0) / 1_048_576) } ?? "Sampling…",
+                               detail: metrics.residentMemoryBytes.map { "Resident \(String(format: "%.0f MB", Double($0) / 1_048_576))" } ?? "Resident memory sampling…",
+                               symbol: "memorychip")
                     MetricTile(title: "LATE SUBMISSIONS", value: model.outputs.openOutputIDs.isEmpty ? "Idle" : "\(metrics.lateSubmissions)",
                                detail: outputDetail("Over target frame interval"), symbol: "exclamationmark.triangle")
                     MetricTile(title: "DROPPED FRAMES", value: "\(metrics.droppedFrames)", detail: "Skipped under GPU backpressure", symbol: "rectangle.slash")
@@ -2306,7 +2315,8 @@ private struct DiagnosticsWorkspacePanel: View {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
         let generatedAt = ISO8601DateFormatter().string(from: Date())
-        let memory = metrics.residentMemoryBytes.map { String(format: "%.0f MB", Double($0) / 1_048_576) } ?? "not sampled"
+        let physicalFootprint = metrics.physicalFootprintBytes.map { String(format: "%.0f MB", Double($0) / 1_048_576) } ?? "not sampled"
+        let residentMemory = metrics.residentMemoryBytes.map { String(format: "%.0f MB", Double($0) / 1_048_576) } ?? "not sampled"
         let cpu = metrics.processCPUPercent.map { String(format: "%.1f%%", $0) } ?? "not sampled"
         let gpuTime = metrics.averageGPUTimingMilliseconds.map { String(format: "%.2f ms", $0) } ?? "no recent GPU sample"
         let mediaLines = model.project.document.media.map { asset in
@@ -2328,7 +2338,7 @@ private struct DiagnosticsWorkspacePanel: View {
             "  FPS: \(metrics.measuredFPS > 0 ? String(format: "%.1f", metrics.measuredFPS) : "idle") · target \(settings.outputFrameRate)",
             "  CPU submission: \(metricMilliseconds(metrics.averageSubmissionMilliseconds))",
             "  GPU time: \(gpuTime)",
-            "  Process CPU: \(cpu) · memory: \(memory)",
+            "  Process CPU: \(cpu) · physical footprint: \(physicalFootprint) · resident: \(residentMemory)",
             "  Late submissions: \(metrics.lateSubmissions) · dropped frames: \(metrics.droppedFrames)",
             "  Frame-buffer estimate: \(String(format: "%.1f MB", estimatedSourceMemoryMB))",
             "  Program state: \(model.project.isBlackout ? "BLACKOUT" : "PROGRAM") · \(model.project.isFrozen ? "frozen" : "running")",
@@ -2724,6 +2734,9 @@ struct SettingsWorkspaceView: View {
                     Button("Open assigned outputs") { model.outputs.openAssignedOutputs() }.buttonStyle(InspectorActionStyle())
                     Button("Close all") { model.outputs.closeAll() }.buttonStyle(InspectorActionStyle())
                 }
+                Text("Use Stack on the mapping canvas to copy its sources and surfaces into an independent canvas. Stack outputs start disabled and unassigned; enable one, assign another display, then open assigned outputs. Turning one off closes its projector renderer. Video and NDI decoding are shared with the original output.")
+                    .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(model.outputs.status).font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
             }
             settingsCard("RECONNECTION", symbol: "arrow.trianglehead.2.clockwise") {

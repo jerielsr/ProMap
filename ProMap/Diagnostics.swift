@@ -95,6 +95,7 @@ final class RenderDiagnostics: ObservableObject {
     @Published private(set) var droppedFrames = 0
     @Published private(set) var processCPUPercent: Double?
     @Published private(set) var residentMemoryBytes: UInt64?
+    @Published private(set) var physicalFootprintBytes: UInt64?
     @Published private(set) var reportUpdatedAt: Date?
 
     private let lock = NSLock()
@@ -115,6 +116,8 @@ final class RenderDiagnostics: ObservableObject {
     private var previousCPUSampleTime: Double?
     private var droppedFrameCount = 0
     private var systemSampleTimer: DispatchSourceTimer?
+    private var lastMemoryLogTime: CFTimeInterval?
+    private var lastLoggedPhysicalFootprint: UInt64?
 
     func startSystemSampling() {
         lock.lock()
@@ -176,7 +179,7 @@ final class RenderDiagnostics: ObservableObject {
     private func sampleSystemAndOutputMetrics() {
         let now = CACurrentMediaTime()
         let processTime = Self.processCPUTime()
-        let residentMemory = Self.residentMemory()
+        let memory = Self.processMemory()
 
         lock.lock()
         let cpuDelta: Double?
@@ -201,7 +204,28 @@ final class RenderDiagnostics: ObservableObject {
             gpuTiming = nil
         }
         let dropped = droppedFrameCount
+        let physicalFootprint = memory?.physicalFootprintBytes
+        let shouldLogMemory: Bool
+        if let physicalFootprint {
+            let previousFootprint = lastLoggedPhysicalFootprint ?? 0
+            let footprintDelta = physicalFootprint > previousFootprint
+                ? physicalFootprint - previousFootprint : previousFootprint - physicalFootprint
+            let loggingInterval = physicalFootprint >= 1_073_741_824 ? 15.0 : 60.0
+            shouldLogMemory = physicalFootprint >= 536_870_912
+                && ((lastMemoryLogTime.map { now - $0 >= loggingInterval } ?? true)
+                    || footprintDelta >= 268_435_456)
+            if shouldLogMemory {
+                lastMemoryLogTime = now
+                lastLoggedPhysicalFootprint = physicalFootprint
+            }
+        } else {
+            shouldLogMemory = false
+        }
         lock.unlock()
+
+        if shouldLogMemory, let memory {
+            AppEventLog.shared.record("Memory", "Process physical footprint \(memory.physicalFootprintBytes / 1_048_576) MB; resident \(memory.residentBytes / 1_048_576) MB")
+        }
 
         DispatchQueue.main.async {
             self.measuredFPS = fps
@@ -210,7 +234,8 @@ final class RenderDiagnostics: ObservableObject {
             self.lateSubmissions = late
             self.droppedFrames = dropped
             self.processCPUPercent = cpuDelta
-            self.residentMemoryBytes = residentMemory
+            self.residentMemoryBytes = memory?.residentBytes
+            self.physicalFootprintBytes = memory?.physicalFootprintBytes
             self.reportUpdatedAt = Date()
         }
     }
@@ -223,15 +248,21 @@ final class RenderDiagnostics: ObservableObject {
         return user + system
     }
 
-    private static func residentMemory() -> UInt64? {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+    private struct ProcessMemory {
+        var residentBytes: UInt64
+        var physicalFootprintBytes: UInt64
+    }
+
+    private static func processMemory() -> ProcessMemory? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { infoPointer in
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), infoPointer, &count)
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), infoPointer, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }
-        return UInt64(info.resident_size)
+        return ProcessMemory(residentBytes: UInt64(info.resident_size),
+                             physicalFootprintBytes: UInt64(info.phys_footprint))
     }
 }
