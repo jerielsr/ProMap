@@ -18,6 +18,7 @@ vertex MapVertex map_vertex(uint vertexID [[vertex_id]]) {
 float polygonCoverage(float2 point, int offset, constant float *u) {
     int count = int(u[offset]);
     if (count < 3) return 1.0;
+    bool needsDistance = u[offset + 3] > 0.0 || abs(u[offset + 5]) > 0.000001;
     bool inside = false;
     float minimumDistance = 1000.0;
     float2 previous = float2(u[offset + 6 + (count - 1) * 2], u[offset + 7 + (count - 1) * 2]);
@@ -27,17 +28,22 @@ float polygonCoverage(float2 point, int offset, constant float *u) {
             (point.x < (previous.x - current.x) * (point.y - current.y) /
                 ((previous.y - current.y) + 0.0000001) + current.x);
         if (crosses) inside = !inside;
-        float2 segment = previous - current;
-        float lengthSquared = max(dot(segment, segment), 0.0000001);
-        float along = clamp(dot(point - current, segment) / lengthSquared, 0.0, 1.0);
-        minimumDistance = min(minimumDistance, distance(point, current + segment * along));
+        if (needsDistance) {
+            float2 segment = previous - current;
+            float lengthSquared = max(dot(segment, segment), 0.0000001);
+            float along = clamp(dot(point - current, segment) / lengthSquared, 0.0, 1.0);
+            minimumDistance = min(minimumDistance, distance(point, current + segment * along));
+        }
         previous = current;
     }
-    float feather = max(u[offset + 3], 0.00001);
-    float signedDistance = (inside ? minimumDistance : -minimumDistance) + u[offset + 5];
-    float coverage = u[offset + 3] > 0.0
-        ? smoothstep(-feather, feather, signedDistance)
-        : (signedDistance >= 0.0 ? 1.0 : 0.0);
+    float coverage = inside ? 1.0 : 0.0;
+    if (needsDistance) {
+        float feather = max(u[offset + 3], 0.00001);
+        float signedDistance = (inside ? minimumDistance : -minimumDistance) + u[offset + 5];
+        coverage = u[offset + 3] > 0.0
+            ? smoothstep(-feather, feather, signedDistance)
+            : (signedDistance >= 0.0 ? 1.0 : 0.0);
+    }
     if (u[offset + 2] > 0.5) coverage = 1.0 - coverage;
     return coverage;
 }
@@ -105,6 +111,9 @@ float3 calibrationColor(float2 uv, int pattern, float outlineBrightness, float o
 }
 
 float3 correctColor(float3 rgb, int start, constant float *u) {
+    if (u[start] == 1.0 && u[start + 1] == 1.0 && u[start + 2] == 1.0 && u[start + 3] == 0.0) {
+        return rgb;
+    }
     float luminance = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     rgb = mix(float3(luminance), rgb, clamp(u[start + 1], 0.0, 2.0));
     rgb = (rgb - 0.5) * clamp(u[start], 0.5, 1.5) + 0.5;
@@ -121,6 +130,10 @@ fragment float4 map_fragment(MapVertex input [[stage_in]],
                              sampler sourceSampler [[sampler(0)]],
                              constant float *u [[buffer(0)]]) {
     float2 outputUV = input.uv;
+    int colorCorrectionStart = 16 + 48 * 38;
+    int backgroundStart = colorCorrectionStart + 4;
+    int transitionStart = colorCorrectionStart + 8;
+    int calibrationStart = transitionStart + 12;
     float denominator = u[6] * outputUV.x + u[7] * outputUV.y + u[8];
     if (abs(denominator) < 0.000001) discard_fragment();
     float2 sourceUV = float2(
@@ -133,6 +146,7 @@ fragment float4 map_fragment(MapVertex input [[stage_in]],
     alpha *= maskGroupCoverage(outputUV, int(u[12]), 16 + 8 * 38, u);
     if (u[15] > 0.5) {
         float4 maskColor = alphaMask.sample(sourceSampler, sourceUV);
+        if (u[calibrationStart + 6] < 0.5) maskColor.a = 1.0;
         float maskValue = u[15] > 1.5 ? dot(maskColor.rgb, float3(0.2126, 0.7152, 0.0722)) : maskColor.a;
         alpha *= clamp(maskValue, 0.0, 1.0);
     }
@@ -145,10 +159,6 @@ fragment float4 map_fragment(MapVertex input [[stage_in]],
     if (alpha <= 0.001) discard_fragment();
 
     int pattern = int(u[10]);
-    int colorCorrectionStart = 16 + 48 * 38;
-    int backgroundStart = colorCorrectionStart + 4;
-    int transitionStart = colorCorrectionStart + 8;
-    int calibrationStart = transitionStart + 12;
     float outlineBrightness = u[calibrationStart + 2];
     float outlineThickness = u[calibrationStart + 3];
     int transitionStyle = int(u[transitionStart]);
@@ -162,6 +172,7 @@ fragment float4 map_fragment(MapVertex input [[stage_in]],
     }
 
     float4 color = source.sample(sourceSampler, sourceUV);
+    if (u[calibrationStart + 4] < 0.5) color.a = 1.0;
     if (pattern != 0) {
         color = float4(calibrationColor(sourceUV, pattern, outlineBrightness, outlineThickness), 1.0);
     } else if (u[14] > 0.5) {
@@ -178,6 +189,7 @@ fragment float4 map_fragment(MapVertex input [[stage_in]],
 
     if (transitionStyle == 1) {
         float4 previousColor = previousSource.sample(sourceSampler, sourceUV);
+        if (u[calibrationStart + 5] < 0.5) previousColor.a = 1.0;
         if (pattern != 0) {
             previousColor = float4(calibrationColor(sourceUV, pattern, outlineBrightness, outlineThickness), 1.0);
         } else if (u[transitionStart + 11] > 0.5) {

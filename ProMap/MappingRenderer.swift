@@ -31,6 +31,13 @@ private struct RenderUniformUpload {
     }
 }
 
+private final class RenderFrameResources {
+    var framesByAssetID: [UUID: CVPixelBuffer?] = [:]
+    var frameHasAlphaByAssetID: [UUID: Bool] = [:]
+    var texturesByPixelBuffer: [ObjectIdentifier: MTLTexture] = [:]
+    var retainedTextures: [CVMetalTexture] = []
+}
+
 final class MappingRenderer: NSObject, MTKViewDelegate {
     private let project: ProjectStore
     private let deck: MediaDeck
@@ -40,7 +47,8 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
     private let pipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
     private static let uniformBufferStride = 8_192
-    private let uniformBufferSemaphore = DispatchSemaphore(value: 3)
+    private let inFlightLock = NSLock()
+    private var inFlightFrameCount = 0
     private var uniformBuffers: [MTLBuffer] = []
     private var nextUniformBufferIndex = 0
     private var textureCache: CVMetalTextureCache?
@@ -51,6 +59,7 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
     private var didLogFirstDrawable = false
     private var didLogMissingDrawable = false
     private var lastLoggedSurfaceFrameStates: [UUID: String] = [:]
+    private var inverseHomographies: [UUID: (corners: [MappingPoint], matrix: [Double])] = [:]
 
     init?(project: ProjectStore, deck: MediaDeck, ndi: NDIController, outputID: UUID, isPreview: Bool) {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -109,10 +118,16 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         if project.isFrozen && !isPreview { return }
+        let maximumFramesInFlight = project.document.settings.lowLatencyRenderingEnabled ? 1 : 3
+        guard reserveFrameSlot(maximum: maximumFramesInFlight) else {
+            if !isPreview { RenderDiagnostics.shared.recordDroppedFrame() }
+            return
+        }
         drawableSize = view.drawableSize
         let submissionStart = CACurrentMediaTime()
         guard let drawable = view.currentDrawable,
               let pass = view.currentRenderPassDescriptor else {
+            releaseFrameSlot()
             if !didLogMissingDrawable {
                 didLogMissingDrawable = true
                 AppEventLog.shared.record("Renderer", "\(isPreview ? "Editor preview" : "Projector output") has no drawable yet; view=\(view.bounds.width)x\(view.bounds.height), drawable=\(drawableSize.width)x\(drawableSize.height)")
@@ -124,11 +139,8 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
             AppEventLog.shared.record("Renderer", "\(isPreview ? "Editor preview" : "Projector output") first drawable: view=\(view.bounds.width)x\(view.bounds.height), drawable=\(drawableSize.width)x\(drawableSize.height), output=\(outputID)")
         }
         guard let command = commandQueue.makeCommandBuffer() else {
+            releaseFrameSlot()
             AppEventLog.shared.record("Renderer", "\(isPreview ? "Editor preview" : "Projector output") could not create a Metal command buffer")
-            return
-        }
-        guard uniformBufferSemaphore.wait(timeout: .now()) == .success else {
-            if !isPreview { RenderDiagnostics.shared.recordDroppedFrame() }
             return
         }
         let frameUniformBuffer = uniformBuffers[nextUniformBufferIndex]
@@ -147,12 +159,13 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
             pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
         }
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
-            uniformBufferSemaphore.signal()
+            releaseFrameSlot()
             return
         }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentSamplerState(sampler, index: 0)
-        var retainedTextures: [CVMetalTexture] = []
+        let resources = RenderFrameResources()
+        let mediaByID = Dictionary(uniqueKeysWithValues: project.document.media.map { ($0.id, $0) })
         var uniformUpload = RenderUniformUpload(buffer: frameUniformBuffer, stride: Self.uniformBufferStride)
 
         let previewScene = isPreview
@@ -160,17 +173,22 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
             : nil
         let globalExclusions: [MappingMask]
         if let previewScene {
-            globalExclusions = previewScene.globalExclusions ?? project.document.globalExclusions
+            globalExclusions = project.globalExclusions(
+                for: outputID,
+                from: previewScene.globalExclusions ?? project.document.globalExclusions
+            )
         } else if let previousExclusions = project.transitionFromGlobalExclusions {
-            globalExclusions = SceneExclusionTransition.blend(from: previousExclusions,
-                                                               to: project.document.globalExclusions,
+            globalExclusions = SceneExclusionTransition.blend(
+                from: project.globalExclusions(for: outputID, from: previousExclusions),
+                to: project.globalExclusions(for: outputID),
                                                                progress: project.transitionProgress)
         } else {
-            globalExclusions = project.document.globalExclusions
+            globalExclusions = project.globalExclusions(for: outputID)
         }
         if (!project.isBlackout || project.blackoutOpacity > 0.0001 || previewScene != nil),
            let output = currentOutput, canRenderOutput {
             let documentSurfaces = project.document.surfaces.filter { $0.outputID == outputID }
+            let documentSurfacesByID = Dictionary(uniqueKeysWithValues: documentSurfaces.map { ($0.id, $0) })
             if let previewScene {
                 let states = Dictionary(uniqueKeysWithValues: previewScene.surfaceStates.map { ($0.surfaceID, $0) })
                 let surfaces = documentSurfaces.map { surface -> ProjectionSurface in
@@ -185,7 +203,7 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
                     drawSurface(surface, sourceID: surface.sourceID, visible: true, opacity: surface.opacity,
                                 output: output, globalExclusions: globalExclusions,
                                 transition: RenderPassTransition(), encoder: encoder,
-                                uniformUpload: &uniformUpload, retainedTextures: &retainedTextures)
+                                uniformUpload: &uniformUpload, mediaByID: mediaByID, resources: resources)
                 }
             } else {
                 let surfaces = documentSurfaces
@@ -200,15 +218,15 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
                                     transition: RenderPassTransition(style: .dissolve, progress: progress,
                                                                     direction: project.transitionDirection, previous: oldState),
                                     encoder: encoder, uniformUpload: &uniformUpload,
-                                    retainedTextures: &retainedTextures)
+                                    mediaByID: mediaByID, resources: resources)
                     }
                 } else if project.transitionStyle == .wipe, !previous.isEmpty {
                     for (surfaceID, oldState) in previous where oldState.isVisible {
-                        guard let surface = surfaces.first(where: { $0.id == surfaceID }) else { continue }
+                        guard let surface = documentSurfacesByID[surfaceID] else { continue }
                         drawSurface(surface, sourceID: oldState.sourceID, visible: true, opacity: oldState.opacity,
                                     output: output, globalExclusions: globalExclusions,
                                     transition: RenderPassTransition(), encoder: encoder,
-                                    uniformUpload: &uniformUpload, retainedTextures: &retainedTextures)
+                                    uniformUpload: &uniformUpload, mediaByID: mediaByID, resources: resources)
                     }
                     for surface in surfaces where surface.isVisible {
                         drawSurface(surface, sourceID: surface.sourceID, visible: true, opacity: surface.opacity,
@@ -216,18 +234,18 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
                                     transition: RenderPassTransition(style: .wipe, progress: progress,
                                                                     direction: project.transitionDirection),
                                     encoder: encoder, uniformUpload: &uniformUpload,
-                                    retainedTextures: &retainedTextures)
+                                    mediaByID: mediaByID, resources: resources)
                     }
                 } else if project.transitionStyle == .dipToColor, !previous.isEmpty {
                     if progress < 0.5 {
                         for (surfaceID, oldState) in previous where oldState.isVisible {
-                            guard let surface = surfaces.first(where: { $0.id == surfaceID }) else { continue }
+                            guard let surface = documentSurfacesByID[surfaceID] else { continue }
                             drawSurface(surface, sourceID: oldState.sourceID, visible: true, opacity: oldState.opacity,
                                         output: output, globalExclusions: globalExclusions,
                                         transition: RenderPassTransition(style: .dipToColor, progress: progress,
                                             direction: project.transitionDirection, dipAmount: progress * 2),
                                         encoder: encoder, uniformUpload: &uniformUpload,
-                                        retainedTextures: &retainedTextures)
+                                        mediaByID: mediaByID, resources: resources)
                         }
                     } else {
                         for surface in surfaces where surface.isVisible {
@@ -236,7 +254,7 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
                                         transition: RenderPassTransition(style: .dipToColor, progress: progress,
                                             direction: project.transitionDirection, dipAmount: (1 - progress) * 2),
                                         encoder: encoder, uniformUpload: &uniformUpload,
-                                        retainedTextures: &retainedTextures)
+                                        mediaByID: mediaByID, resources: resources)
                         }
                     }
                 } else {
@@ -244,22 +262,22 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
                         drawSurface(surface, sourceID: surface.sourceID, visible: true, opacity: surface.opacity,
                                     output: output, globalExclusions: globalExclusions,
                                     transition: RenderPassTransition(), encoder: encoder,
-                                    uniformUpload: &uniformUpload, retainedTextures: &retainedTextures)
+                                    uniformUpload: &uniformUpload, mediaByID: mediaByID, resources: resources)
                     }
                 }
             }
         }
         encoder.endEncoding()
         command.present(drawable)
-        let uniformBufferSemaphore = self.uniformBufferSemaphore
+        let retainedTextures = resources.retainedTextures
         let shouldRecordGPUTime = !isPreview
         let diagnostics = RenderDiagnostics.shared
-        command.addCompletedHandler { completedCommand in
+        command.addCompletedHandler { [weak self] completedCommand in
             _ = retainedTextures.count
             if shouldRecordGPUTime, completedCommand.gpuEndTime > completedCommand.gpuStartTime {
                 diagnostics.recordGPUTime(milliseconds: (completedCommand.gpuEndTime - completedCommand.gpuStartTime) * 1000)
             }
-            uniformBufferSemaphore.signal()
+            self?.releaseFrameSlot()
         }
         command.commit()
         if !isPreview {
@@ -269,34 +287,39 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    private func reserveFrameSlot(maximum: Int) -> Bool {
+        inFlightLock.lock()
+        defer { inFlightLock.unlock() }
+        guard inFlightFrameCount < maximum else { return false }
+        inFlightFrameCount += 1
+        return true
+    }
+
+    private func releaseFrameSlot() {
+        inFlightLock.lock()
+        inFlightFrameCount = max(0, inFlightFrameCount - 1)
+        inFlightLock.unlock()
+    }
+
     @MainActor
     private func drawSurface(_ surface: ProjectionSurface, sourceID: UUID?, visible: Bool, opacity: Double,
                              output: ProjectionOutput, globalExclusions: [MappingMask], transition: RenderPassTransition,
                              encoder: MTLRenderCommandEncoder,
                              uniformUpload: inout RenderUniformUpload,
-                             retainedTextures: inout [CVMetalTexture]) {
+                             mediaByID: [UUID: MediaAsset], resources: RenderFrameResources) {
         guard visible || (transition.style == .dissolve && transition.previous?.isVisible == true) else { return }
         var renderSurface = surface
         renderSurface.sourceID = sourceID
         renderSurface.isVisible = visible
         renderSurface.opacity = opacity
-        let asset = sourceID.flatMap { id in project.document.media.first(where: { $0.id == id }) }
-        let frame: CVPixelBuffer?
-        if let asset, asset.kind == .ndi {
-            frame = ndi.frame(fallback: project.document.settings.ndiFallback)
-                ?? (project.document.settings.ndiFallback == .fallbackMedia
-                    ? project.document.settings.ndiFallbackMediaID.flatMap { deck.frame(for: $0) } : nil)
-        } else if let asset {
-            frame = deck.frame(for: asset.id)
-        } else {
-            frame = nil
-        }
+        let asset = sourceID.flatMap { mediaByID[$0] }
+        let frame = pixelBuffer(for: sourceID, mediaByID: mediaByID, resources: resources)
         let viewName = isPreview ? "Editor preview" : "Projector output"
         let texture: MTLTexture
         let frameState: String
         if let frame {
             let dimensions = "\(CVPixelBufferGetWidth(frame))x\(CVPixelBufferGetHeight(frame))"
-            if let sourceTexture = makeTexture(from: frame, retained: &retainedTextures) {
+            if let sourceTexture = makeTexture(from: frame, resources: resources) {
                 texture = sourceTexture
                 frameState = "\(asset?.name ?? "Source") frame \(dimensions) · Metal texture ready"
             } else {
@@ -312,13 +335,17 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
             AppEventLog.shared.record("Renderer", "\(viewName) surface \(surface.name): \(frameState)")
         }
 
-        let previousAsset = transition.previous?.sourceID.flatMap { id in project.document.media.first(where: { $0.id == id }) }
-        let previousFrame = previousAsset.flatMap { $0.kind == .ndi ? ndi.frame(fallback: project.document.settings.ndiFallback) : deck.frame(for: $0.id) }
-        let previousTexture = previousFrame.flatMap { makeTexture(from: $0, retained: &retainedTextures) } ?? blackTexture
+        let previousFrame = pixelBuffer(for: transition.previous?.sourceID, mediaByID: mediaByID, resources: resources)
+        let previousTexture = previousFrame.flatMap { makeTexture(from: $0, resources: resources) } ?? blackTexture
 
-        let alphaFrame = surface.alphaMaskSourceID.flatMap { deck.frame(for: $0) }
-        let alphaTexture = alphaFrame.flatMap { makeTexture(from: $0, retained: &retainedTextures) } ?? blackTexture
+        let alphaFrame = pixelBuffer(for: surface.alphaMaskSourceID, mediaByID: mediaByID, resources: resources)
+        let alphaTexture = alphaFrame.flatMap { makeTexture(from: $0, resources: resources) } ?? blackTexture
+        let sourceHasAlpha = sourceID.flatMap { resources.frameHasAlphaByAssetID[$0] } ?? true
+        let previousHasAlpha = transition.previous?.sourceID.flatMap { resources.frameHasAlphaByAssetID[$0] } ?? true
+        let alphaMaskHasAlpha = surface.alphaMaskSourceID.flatMap { resources.frameHasAlphaByAssetID[$0] } ?? true
         var uniforms = makeUniforms(surface: renderSurface, output: output, asset: asset,
+                                    sourceHasAlpha: sourceHasAlpha,
+                                    previousHasAlpha: previousHasAlpha, alphaMaskHasAlpha: alphaMaskHasAlpha,
                                     globalExclusions: globalExclusions,
                                     previous: transition.previous, transition: transition)
         uniforms[15] = alphaFrame == nil ? 0 : (surface.alphaMaskUsesLuminance ? 2 : 1)
@@ -349,7 +376,35 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
         return MTLScissorRect(x: x, y: y, width: maximumPixelX - x, height: maximumPixelY - y)
     }
 
-    private func makeTexture(from pixelBuffer: CVPixelBuffer, retained: inout [CVMetalTexture]) -> MTLTexture? {
+    @MainActor
+    private func pixelBuffer(for assetID: UUID?, mediaByID: [UUID: MediaAsset],
+                             resources: RenderFrameResources) -> CVPixelBuffer? {
+        guard let assetID, let asset = mediaByID[assetID] else { return nil }
+        if let cached = resources.framesByAssetID[assetID] { return cached }
+
+        let frame: CVPixelBuffer?
+        if asset.kind == .ndi {
+            if let ndiFrame = ndi.frameWithAlpha(fallback: project.document.settings.ndiFallback) {
+                frame = ndiFrame.pixelBuffer
+                resources.frameHasAlphaByAssetID[assetID] = ndiFrame.hasAlpha
+            } else if project.document.settings.ndiFallback == .fallbackMedia,
+                      let fallbackID = project.document.settings.ndiFallbackMediaID {
+                frame = pixelBuffer(for: fallbackID, mediaByID: mediaByID, resources: resources)
+                resources.frameHasAlphaByAssetID[assetID] = resources.frameHasAlphaByAssetID[fallbackID] ?? true
+            } else {
+                frame = nil
+                resources.frameHasAlphaByAssetID[assetID] = true
+            }
+        } else {
+            frame = deck.frame(for: asset.id)
+        }
+        resources.framesByAssetID.updateValue(frame, forKey: assetID)
+        return frame
+    }
+
+    private func makeTexture(from pixelBuffer: CVPixelBuffer, resources: RenderFrameResources) -> MTLTexture? {
+        let key = ObjectIdentifier(pixelBuffer)
+        if let texture = resources.texturesByPixelBuffer[key] { return texture }
         guard let cache = textureCache else { return nil }
         var textureReference: CVMetalTexture?
         let status = CVMetalTextureCacheCreateTextureFromImage(
@@ -358,12 +413,15 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
         )
         guard status == kCVReturnSuccess, let textureReference,
               let texture = CVMetalTextureGetTexture(textureReference) else { return nil }
-        retained.append(textureReference)
+        resources.texturesByPixelBuffer[key] = texture
+        resources.retainedTextures.append(textureReference)
         return texture
     }
 
     @MainActor
     private func makeUniforms(surface: ProjectionSurface, output: ProjectionOutput, asset: MediaAsset?,
+                              sourceHasAlpha: Bool, previousHasAlpha: Bool,
+                              alphaMaskHasAlpha: Bool,
                               globalExclusions: [MappingMask], previous: SurfaceSceneState?,
                               transition: RenderPassTransition) -> [Float] {
         let slotSize = 38
@@ -373,16 +431,31 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
         let colorCorrectionStart = exclusionStart + 32 * slotSize
         let transitionStart = colorCorrectionStart + 8
         let calibrationStart = transitionStart + 12
-        var values = [Float](repeating: 0, count: calibrationStart + 4)
-        let inverse = Self.inverseHomography(surface.corners) ?? [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        var values = [Float](repeating: 0, count: calibrationStart + 7)
+        let inverse: [Double]
+        if let cached = inverseHomographies[surface.id], cached.corners == surface.corners {
+            inverse = cached.matrix
+        } else {
+            let matrix = Self.inverseHomography(surface.corners) ?? [1, 0, 0, 0, 1, 0, 0, 0, 1]
+            inverseHomographies[surface.id] = (surface.corners, matrix)
+            inverse = matrix
+        }
         for index in 0..<9 { values[index] = Float(inverse[index]) }
         let transitionOverlay = isPreview && project.previewSceneID != nil ? 1 : project.transitionOverlay
         let blackoutLevel = isPreview && project.previewSceneID != nil ? 1 : project.blackoutOpacity
         values[9] = Float(output.brightness * output.opacity * transitionOverlay * blackoutLevel)
         values[10] = Float(CalibrationPattern.allCases.firstIndex(of: project.calibrationPattern) ?? 0)
-        values[11] = Float(surface.masks.filter { $0.role == .input && $0.isEnabled }.count)
-        values[12] = Float(surface.masks.filter { $0.role == .output && $0.isEnabled }.count)
-        values[13] = Float(globalExclusions.filter(\.isEnabled).count)
+        var inputMaskCount = 0
+        var outputMaskCount = 0
+        for mask in surface.masks where mask.isEnabled {
+            if mask.role == .input { inputMaskCount += 1 }
+            else { outputMaskCount += 1 }
+        }
+        values[11] = Float(inputMaskCount)
+        values[12] = Float(outputMaskCount)
+        var enabledExclusionCount = 0
+        for mask in globalExclusions where mask.isEnabled { enabledExclusionCount += 1 }
+        values[13] = Float(enabledExclusionCount)
         values[14] = asset == nil ? 1 : 0
         values[15] = 0
         var inputIndex = 0
@@ -396,8 +469,10 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
                 outputIndex += 1
             }
         }
-        for (index, mask) in globalExclusions.filter(\.isEnabled).prefix(32).enumerated() {
-            Self.encode(mask: mask, at: exclusionStart + index * slotSize, into: &values)
+        var exclusionIndex = 0
+        for mask in globalExclusions where mask.isEnabled && exclusionIndex < 32 {
+            Self.encode(mask: mask, at: exclusionStart + exclusionIndex * slotSize, into: &values)
+            exclusionIndex += 1
         }
         values[colorCorrectionStart] = Float(output.contrast)
         values[colorCorrectionStart + 1] = Float(output.saturation)
@@ -423,18 +498,22 @@ final class MappingRenderer: NSObject, MTKViewDelegate {
         values[calibrationStart + 1] = project.calibrationFlashIsOn ? 1 : 0
         values[calibrationStart + 2] = Float(project.document.settings.calibrationOutlineBrightness)
         values[calibrationStart + 3] = Float(project.document.settings.calibrationOutlineThickness)
+        values[calibrationStart + 4] = sourceHasAlpha ? 1 : 0
+        values[calibrationStart + 5] = previousHasAlpha ? 1 : 0
+        values[calibrationStart + 6] = alphaMaskHasAlpha ? 1 : 0
         return values
     }
 
     private static func encode(mask: MappingMask, at offset: Int, into values: inout [Float]) {
-        let points = Array(mask.points.prefix(16))
-        values[offset] = Float(points.count)
+        let pointCount = min(mask.points.count, 16)
+        values[offset] = Float(pointCount)
         values[offset + 1] = Float(mask.operation == .subtract ? 1 : mask.operation == .intersect ? 2 : 0)
         values[offset + 2] = mask.isInverted ? 1 : 0
         values[offset + 3] = Float(mask.feather)
         values[offset + 4] = Float(mask.strength)
         values[offset + 5] = Float(mask.expansion)
-        for (index, point) in points.enumerated() {
+        for index in 0..<pointCount {
+            let point = mask.points[index]
             values[offset + 6 + index * 2] = Float(point.x)
             values[offset + 7 + index * 2] = Float(point.y)
         }

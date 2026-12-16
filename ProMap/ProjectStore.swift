@@ -94,6 +94,14 @@ final class ProjectStore: ObservableObject {
         document.surfaces.filter { $0.outputID == selectedOutputID }
     }
 
+    var globalExclusionsForSelectedOutput: [MappingMask] {
+        globalExclusions(for: selectedOutputID)
+    }
+
+    func globalExclusions(for outputID: UUID, from masks: [MappingMask]? = nil) -> [MappingMask] {
+        (masks ?? document.globalExclusions).filter { ($0.outputID ?? ProjectionOutput.mainID) == outputID }
+    }
+
     var canDuplicateSelectedOutputForStacking: Bool {
         guard document.outputs.count < 8 else { return false }
         let surfaceCount = max(surfacesForSelectedOutput.count, 1)
@@ -298,6 +306,17 @@ final class ProjectStore: ObservableObject {
         if selectedMediaID == id { selectedMediaID = nil }
     }
 
+    func moveMedia(_ id: UUID, toIndex destinationIndex: Int) {
+        guard let sourceIndex = document.media.firstIndex(where: { $0.id == id }),
+              !document.media.isEmpty else { return }
+        var media = document.media
+        let destination = min(max(destinationIndex, 0), media.count - 1)
+        guard sourceIndex != destination else { return }
+        let item = media.remove(at: sourceIndex)
+        media.insert(item, at: min(destination, media.count))
+        document.media = media
+    }
+
     func updateMask(surfaceID: UUID, maskID: UUID, _ update: (inout MappingMask) -> Void) {
         updateSurface(surfaceID) { surface in
             guard let index = surface.masks.firstIndex(where: { $0.id == maskID }) else { return }
@@ -333,6 +352,7 @@ final class ProjectStore: ObservableObject {
         let previous = document.globalExclusions[index]
         var reset = MappingMask.rectangle(name: previous.name, role: .output)
         reset.id = previous.id
+        reset.outputID = previous.outputID
         reset.triggerToken = previous.triggerToken
         document.globalExclusions[index] = reset
     }
@@ -529,9 +549,10 @@ final class ProjectStore: ObservableObject {
 
     @discardableResult
     func addGlobalExclusion() -> UUID {
-        let count = document.globalExclusions.count + 1
+        let count = globalExclusionsForSelectedOutput.count + 1
         var mask = MappingMask.rectangle(name: "Exclusion \(count)", role: .output)
         mask.id = UUID()
+        mask.outputID = selectedOutputID
         mask.points = [MappingPoint(0.4, 0.35), MappingPoint(0.6, 0.35),
                        MappingPoint(0.6, 0.65), MappingPoint(0.4, 0.65)]
         document.globalExclusions.append(mask)
@@ -600,6 +621,16 @@ final class ProjectStore: ObservableObject {
         stackedOutput.displayID = nil
         stackedOutput.isEnabled = false
 
+        let stackedExclusions = updatedDocument.globalExclusions
+            .filter { ($0.outputID ?? ProjectionOutput.mainID) == id }
+            .map { original -> MappingMask in
+                var copy = original
+                copy.id = UUID()
+                copy.outputID = stackedOutput.id
+                copy.triggerToken = UUID().uuidString.lowercased()
+                return copy
+            }
+
         let stackedSurfaces: [ProjectionSurface]
         if sourceSurfaces.isEmpty {
             stackedSurfaces = [ProjectionSurface(name: "Surface 1", outputID: stackedOutput.id)]
@@ -623,9 +654,22 @@ final class ProjectStore: ObservableObject {
 
         updatedDocument.outputs.append(stackedOutput)
         updatedDocument.surfaces.append(contentsOf: stackedSurfaces)
+        updatedDocument.globalExclusions.append(contentsOf: stackedExclusions)
 
         // Keep existing scenes and cues in step with the original output's source/visibility state.
         for sceneIndex in updatedDocument.scenes.indices {
+            if let sceneExclusions = updatedDocument.scenes[sceneIndex].globalExclusions {
+                let sceneStackExclusions = sceneExclusions
+                    .filter { ($0.outputID ?? ProjectionOutput.mainID) == id }
+                    .map { original -> MappingMask in
+                        var copy = original
+                        copy.id = UUID()
+                        copy.outputID = stackedOutput.id
+                        copy.triggerToken = UUID().uuidString.lowercased()
+                        return copy
+                    }
+                updatedDocument.scenes[sceneIndex].globalExclusions?.append(contentsOf: sceneStackExclusions)
+            }
             for pair in zip(sourceSurfaces, stackedSurfaces) {
                 let original = pair.0
                 let copy = pair.1
@@ -661,6 +705,10 @@ final class ProjectStore: ObservableObject {
         guard document.outputs.count > 1 else { return }
         let fallbackID = document.outputs.first(where: { $0.id != id })?.id ?? ProjectionOutput.mainID
         document.outputs.removeAll { $0.id == id }
+        document.globalExclusions.removeAll { $0.outputID == id }
+        for sceneIndex in document.scenes.indices {
+            document.scenes[sceneIndex].globalExclusions?.removeAll { $0.outputID == id }
+        }
         for surfaceID in document.surfaces.filter({ $0.outputID == id }).map(\.id) {
             updateSurface(surfaceID) { $0.outputID = fallbackID }
         }

@@ -84,6 +84,9 @@ final class ProMapAppModel: ObservableObject {
         RenderDiagnostics.shared.startSystemSampling()
         project.configureInitialBlackout()
         AppEventLog.shared.record("App", "Started; blackout on launch=\(project.document.settings.blackoutOnLaunch), output blackout=\(project.isBlackout), displays=\(project.physicalDisplays.map(\.name).joined(separator: ", "))")
+        if project.document.settings.ndiEnabled {
+            ndi.checkLocalNetworkPermissionIfNeeded()
+        }
         synchronize(project.document)
     }
 

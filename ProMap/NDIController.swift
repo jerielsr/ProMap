@@ -27,7 +27,7 @@ enum LocalNetworkPermissionStatus: Equatable {
     var detail: String {
         switch self {
         case .notChecked:
-            "Run a Bonjour check to request access from macOS if it has not been decided yet."
+            "ProMap requests local-network access at startup when NDI is enabled."
         case .checking:
             "ProMap is starting an NDI Bonjour browse. Accept the macOS prompt if it appears."
         case .allowed(let serviceCount):
@@ -113,6 +113,7 @@ final class NDIController: ObservableObject {
     private var pendingPreviewGeneration: Int?
     private var previewImageUpdateScheduled = false
     private var latestFrame: CVPixelBuffer?
+    private var latestFrameHasAlpha = false
     private var pixelBufferPool: CVPixelBufferPool?
     private var pixelBufferPoolDimensions: (width: Int32, height: Int32)?
     private var pixelBufferPoolAllocationThreshold = 0
@@ -127,6 +128,9 @@ final class NDIController: ObservableObject {
 
     func checkLocalNetworkPermissionIfNeeded() {
         guard case .notChecked = localNetworkPermissionStatus else { return }
+        // If the permission prompt is accepted, rebuild an active receiver that
+        // may have started before local-network access became available.
+        reconnectAfterNetworkAccess = true
         requestLocalNetworkPermission()
     }
 
@@ -135,6 +139,7 @@ final class NDIController: ObservableObject {
         let generation = localNetworkProbeGeneration
         localNetworkPermissionStatus = .checking
         localNetworkNDIServiceCount = 0
+        AppEventLog.shared.record("NDI", "Starting Local Network permission check for Bonjour service _ndi._tcp")
 
         let previousBrowser = localNetworkBrowser
         localNetworkBrowser = nil
@@ -153,9 +158,13 @@ final class NDIController: ObservableObject {
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             DispatchQueue.main.async {
                 guard let self, self.localNetworkProbeGeneration == generation else { return }
+                let previousCount = self.localNetworkNDIServiceCount
                 self.localNetworkNDIServiceCount = results.count
                 if self.localNetworkPermissionStatus.isAllowed {
                     self.localNetworkPermissionStatus = .allowed(serviceCount: results.count)
+                }
+                if previousCount != results.count {
+                    AppEventLog.shared.record("NDI", "Local Network Bonjour browse found \(results.count) NDI service(s)")
                 }
             }
         }
@@ -169,12 +178,13 @@ final class NDIController: ObservableObject {
     }
 
     private func updateLocalNetworkPermissionStatus(for state: NWBrowser.State) {
+        let previousStatus = localNetworkPermissionStatus
         switch state {
         case .setup:
             localNetworkPermissionStatus = .checking
         case .ready:
             localNetworkPermissionStatus = .allowed(serviceCount: localNetworkNDIServiceCount)
-            if reconnectAfterNetworkAccess {
+            if reconnectAfterNetworkAccess || (!currentName.isEmpty && !isConnected) {
                 reconnectAfterNetworkAccess = false
                 reconnectActiveReceivers()
             }
@@ -190,6 +200,9 @@ final class NDIController: ObservableObject {
             break
         @unknown default:
             localNetworkPermissionStatus = .failed("Unknown Bonjour browser state")
+        }
+        if localNetworkPermissionStatus != previousStatus {
+            AppEventLog.shared.record("NDI", "Local Network permission state: \(localNetworkPermissionStatus.title) · \(localNetworkPermissionStatus.detail)")
         }
     }
 
@@ -263,6 +276,7 @@ final class NDIController: ObservableObject {
         AppEventLog.shared.record("NDI", "Starting program receiver for \(name); advertised URL present=\(!url.isEmpty); highest bandwidth=\(highestBandwidth)")
         frameLock.lock()
         latestFrame = nil
+        latestFrameHasAlpha = false
         lastFrameTime = .distantPast
         frameLock.unlock()
         receiverQueue.async { [weak self] in
@@ -327,6 +341,10 @@ final class NDIController: ObservableObject {
     }
 
     func frame(fallback: NDIFallback) -> CVPixelBuffer? {
+        frameWithAlpha(fallback: fallback)?.pixelBuffer
+    }
+
+    func frameWithAlpha(fallback: NDIFallback) -> (pixelBuffer: CVPixelBuffer, hasAlpha: Bool)? {
         let isTransportConnected = isConnected
         frameLock.lock()
         defer { frameLock.unlock() }
@@ -335,7 +353,9 @@ final class NDIController: ObservableObject {
         // reconnect. FreeShow can take a moment to re-advertise its source,
         // while the last decoded frame is still a valid surface input.
         let frameIsRecent = Date().timeIntervalSince(lastFrameTime) < 2.5
-        if isTransportConnected || frameIsRecent || fallback == .holdLastFrame { return latestFrame }
+        if isTransportConnected || frameIsRecent || fallback == .holdLastFrame {
+            return (latestFrame, latestFrameHasAlpha)
+        }
         return nil
     }
 
@@ -453,6 +473,7 @@ final class NDIController: ObservableObject {
             self.receiver = nil
             self.frameLock.lock()
             self.latestFrame = nil
+            self.latestFrameHasAlpha = false
             self.lastFrameTime = .distantPast
             self.frameLock.unlock()
             DispatchQueue.main.async {
@@ -486,6 +507,7 @@ final class NDIController: ObservableObject {
             self.receiver = nil
             self.frameLock.lock()
             self.latestFrame = nil
+            self.latestFrameHasAlpha = false
             self.lastFrameTime = .distantPast
             self.frameLock.unlock()
             DispatchQueue.main.async {
@@ -582,7 +604,8 @@ final class NDIController: ObservableObject {
                         if let pixelBuffer = copyVideoFrame(video, into: &pixelBufferPool,
                                                             dimensions: &pixelBufferPoolDimensions,
                                                             allocationThreshold: &pixelBufferPoolAllocationThreshold,
-                                                            poolExhausted: &poolExhausted) {
+                                                            poolExhausted: &poolExhausted,
+                                                            normalizeOpaqueAlpha: false) {
                             convertedVideoFrames += 1
                             if !didLogFirstFrame {
                                 didLogFirstFrame = true
@@ -590,6 +613,7 @@ final class NDIController: ObservableObject {
                             }
                             frameLock.lock()
                             latestFrame = pixelBuffer
+                            latestFrameHasAlpha = video.hasAlpha
                             lastFrameTime = Date()
                             frameLock.unlock()
                             noConnectionSince = nil
@@ -860,7 +884,8 @@ final class NDIController: ObservableObject {
                                 into pool: inout CVPixelBufferPool?,
                                 dimensions: inout (width: Int32, height: Int32)?,
                                 allocationThreshold: inout Int,
-                                poolExhausted: inout Bool) -> CVPixelBuffer? {
+                                poolExhausted: inout Bool,
+                                normalizeOpaqueAlpha: Bool = true) -> CVPixelBuffer? {
         poolExhausted = false
         guard frame.width > 0, frame.height > 0, frame.width <= 8192, frame.height <= 8192,
               frame.stride >= frame.width * 4, let data = frame.data else { return nil }
@@ -906,7 +931,7 @@ final class NDIController: ObservableObject {
             memcpy(destinationRow,
                    UnsafeRawPointer(data).advanced(by: row * Int(frame.stride)),
                    min(targetStride, Int(frame.width) * 4))
-            if !frame.hasAlpha {
+            if normalizeOpaqueAlpha && !frame.hasAlpha {
                 // NDIlib_recv_color_format_BGRX_BGRA returns BGRX for sources
                 // without alpha. The X byte is padding, not transparency; set
                 // it opaque before exposing the data as a BGRA pixel buffer.

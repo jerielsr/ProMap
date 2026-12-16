@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum WorkspaceMode: String, CaseIterable, Identifiable {
     case mapping = "Map"
@@ -199,6 +200,7 @@ private struct SourceLibraryPanel: View {
     @State private var sourceName = ""
     @State private var sourceURL = ""
     @State private var search = ""
+    @State private var draggedMediaID: UUID?
 
     private var filteredMedia: [MediaAsset] {
         guard !search.isEmpty else { return model.project.document.media }
@@ -236,7 +238,18 @@ private struct SourceLibraryPanel: View {
                         emptyLibrary
                     }
                     ForEach(filteredMedia) { asset in
-                        MediaSourceRow(model: model, asset: asset)
+                        if search.isEmpty {
+                            MediaSourceRow(model: model, asset: asset)
+                                .onDrag {
+                                    draggedMediaID = asset.id
+                                    return NSItemProvider(object: asset.id.uuidString as NSString)
+                                }
+                                .onDrop(of: [UTType.text], delegate: MediaAssetReorderDropDelegate(
+                                    targetID: asset.id, model: model, draggedID: $draggedMediaID
+                                ))
+                        } else {
+                            MediaSourceRow(model: model, asset: asset)
+                        }
                     }
                     if model.project.document.settings.ndiEnabled {
                         HStack {
@@ -392,6 +405,35 @@ private struct NDIPreviewCard: View {
     }
 }
 
+private struct MediaAssetReorderDropDelegate: DropDelegate {
+    let targetID: UUID
+    let model: ProMapAppModel
+    @Binding var draggedID: UUID?
+
+    func dropEntered(info: DropInfo) {
+        guard let draggedID, draggedID != targetID else { return }
+        let media = model.project.document.media
+        guard let sourceIndex = media.firstIndex(where: { $0.id == draggedID }),
+              let targetIndex = media.firstIndex(where: { $0.id == targetID }) else { return }
+
+        let insertionIndex = targetIndex + (info.location.y > 26 ? 1 : 0)
+        let destinationIndex = sourceIndex < insertionIndex ? insertionIndex - 1 : insertionIndex
+        guard sourceIndex != destinationIndex else { return }
+        withAnimation(.easeInOut(duration: 0.12)) {
+            model.project.moveMedia(draggedID, toIndex: destinationIndex)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggedID = nil
+        return true
+    }
+}
+
 private struct MediaSourceRow: View {
     @ObservedObject var model: ProMapAppModel
     @ObservedObject private var deck: MediaDeck
@@ -437,6 +479,10 @@ private struct MediaSourceRow: View {
                     .foregroundStyle(ProMapPalette.secondary)
                 }
                 Spacer(minLength: 0)
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(ProMapPalette.secondary.opacity(0.8))
+                    .help("Drag to reorder sources")
                 if assigned { Circle().fill(ProMapPalette.accent).frame(width: 5, height: 5) }
             }
             .padding(.horizontal, 8).padding(.vertical, 7)
@@ -564,12 +610,23 @@ private struct MappingPreview: View {
             let size = fittedSize(in: geometry.size, aspect: aspect)
             ZStack {
                 RoundedRectangle(cornerRadius: 10).fill(Color.black)
-                MetalOutputView(project: model.project, deck: model.mediaDeck, ndi: model.ndi,
-                                outputID: model.project.selectedOutputID,
-                                frameRate: model.project.document.settings.previewFrameRate,
-                                renderScale: model.project.document.settings.previewRenderScale, isPreview: true)
+                if model.project.document.settings.livePreviewEnabled {
+                    MetalOutputView(project: model.project, deck: model.mediaDeck, ndi: model.ndi,
+                                    outputID: model.project.selectedOutputID,
+                                    frameRate: model.project.document.settings.previewFrameRate,
+                                    renderScale: model.project.document.settings.previewRenderScale, isPreview: true)
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                } else {
+                    VStack(spacing: 7) {
+                        Image(systemName: "eye.slash").font(.system(size: 20)).foregroundStyle(ProMapPalette.secondary)
+                        Text("LIVE PREVIEW DISABLED").font(.system(size: 9, weight: .bold)).tracking(0.7)
+                        Text("Projector output is unaffected")
+                            .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                    }
                     .frame(width: size.width, height: size.height)
-                    .clipped()
+                    .background(Color.black)
+                }
                 MappingOverlay(model: model, selectedMaskID: $selectedMaskID)
                     .frame(width: size.width, height: size.height)
                     .coordinateSpace(name: "mappingCanvas")
@@ -796,7 +853,8 @@ private struct MappingOverlay: View {
             let previewScene = model.project.previewSceneID.flatMap { id in
                 model.project.document.scenes.first(where: { $0.id == id })
             }
-            let globalExclusions = previewScene?.globalExclusions ?? model.project.document.globalExclusions
+            let exclusionState = previewScene?.globalExclusions ?? model.project.document.globalExclusions
+            let globalExclusions = model.project.globalExclusions(for: model.project.selectedOutputID, from: exclusionState)
             ZStack(alignment: .topLeading) {
                 MappingArtwork(surfaces: model.project.surfacesForSelectedOutput,
                                media: model.project.document.media,
@@ -1462,7 +1520,6 @@ private struct SurfaceInspectorPanel: View {
                     geometryCard(surface)
                     maskSection(surface, role: .input)
                     maskSection(surface, role: .output)
-                    globalExclusionsCard
                     Button(role: .destructive) { model.project.deleteSurface(surface.id) } label: {
                         Label("Delete surface", systemImage: "trash")
                             .font(.system(size: 10, weight: .medium)).frame(maxWidth: .infinity, alignment: .leading)
@@ -1474,8 +1531,9 @@ private struct SurfaceInspectorPanel: View {
                         Text("No surface selected").font(.system(size: 11, weight: .semibold))
                         Text("Add a surface to begin mapping.").font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity).padding(20)
+                    .frame(maxWidth: .infinity).padding(20)
                 }
+                globalExclusionsCard
             }
             .padding(14)
         }
@@ -1621,14 +1679,17 @@ private struct SurfaceInspectorPanel: View {
     }
 
     private var globalExclusionsCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let exclusions = model.project.globalExclusionsForSelectedOutput
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                sectionTitle("GLOBAL EXCLUSIONS", trailing: "\(model.project.document.globalExclusions.count)")
+                sectionTitle("OUTPUT EXCLUSIONS", trailing: "\(exclusions.count)")
                 Spacer()
                 Button { selectedMaskID = model.project.addGlobalExclusion() } label: { Image(systemName: "plus.circle.fill").foregroundStyle(ProMapPalette.red) }
-                    .buttonStyle(.plain).help("Add output-space exclusion")
+                    .buttonStyle(.plain).help("Add an exclusion to \(model.project.selectedOutput?.name ?? "this output")")
             }
-            ForEach(model.project.document.globalExclusions) { mask in
+            Text("Projector-space zones for \(model.project.selectedOutput?.name ?? "the selected output") only.")
+                .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+            ForEach(exclusions) { mask in
                 VStack(alignment: .leading, spacing: 7) {
                     HStack {
                         Toggle("", isOn: globalMaskBinding(mask.id, \.isEnabled)).labelsHidden().toggleStyle(.switch).controlSize(.mini)
@@ -1911,7 +1972,11 @@ private struct ScenesWorkspacePanel: View {
     }
 
     private func sceneCard(_ scene: ProjectionScene) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let activeOutputZoneCount = model.project.globalExclusions(
+            for: model.project.selectedOutputID,
+            from: scene.globalExclusions ?? model.project.document.globalExclusions
+        ).filter(\.isEnabled).count
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 ZStack {
                     RoundedRectangle(cornerRadius: 7).fill(ProMapPalette.accent.opacity(0.12))
@@ -1944,7 +2009,7 @@ private struct ScenesWorkspacePanel: View {
                 Text(String(format: "%.1fs", scene.duration))
                 Text("·")
                 Text("\(scene.surfaceStates.filter(\.isVisible).count) visible surfaces")
-                Text(scene.globalExclusions.map { "\($0.filter(\.isEnabled).count) active zones" } ?? "Live global zones")
+                Text("\(activeOutputZoneCount) zones on selected output")
             }
             .font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(ProMapPalette.secondary)
             HStack(spacing: 7) {
@@ -2114,15 +2179,22 @@ private struct CueSettingsCard: View {
                     .font(.system(size: 8, weight: .medium)).buttonStyle(.plain).foregroundStyle(ProMapPalette.accent)
             }
             if model.project.previewSceneID == cue.sceneID {
-                MetalOutputView(project: model.project, deck: model.mediaDeck, ndi: model.ndi,
-                                outputID: model.project.selectedOutputID,
-                                frameRate: model.project.document.settings.previewFrameRate,
-                                renderScale: model.project.document.settings.previewRenderScale, isPreview: true)
-                    .aspectRatio(CGFloat(model.project.selectedOutput?.width ?? 1920) /
-                                 CGFloat(max(model.project.selectedOutput?.height ?? 1080, 1)), contentMode: .fit)
-                    .frame(maxWidth: .infinity).frame(height: 112)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(ProMapPalette.border, lineWidth: 1))
+                if model.project.document.settings.livePreviewEnabled {
+                    MetalOutputView(project: model.project, deck: model.mediaDeck, ndi: model.ndi,
+                                    outputID: model.project.selectedOutputID,
+                                    frameRate: model.project.document.settings.previewFrameRate,
+                                    renderScale: model.project.document.settings.previewRenderScale, isPreview: true)
+                        .aspectRatio(CGFloat(model.project.selectedOutput?.width ?? 1920) /
+                                     CGFloat(max(model.project.selectedOutput?.height ?? 1080, 1)), contentMode: .fit)
+                        .frame(maxWidth: .infinity).frame(height: 112)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(ProMapPalette.border, lineWidth: 1))
+                } else {
+                    Label("Live preview disabled in Performance settings", systemImage: "eye.slash")
+                        .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                        .frame(maxWidth: .infinity).frame(height: 112)
+                        .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                }
             }
             TextField("Cue name", text: cueBinding(\.name)).textFieldStyle(.roundedBorder)
             TextField("Description", text: cueBinding(\.description)).textFieldStyle(.roundedBorder)
@@ -2633,6 +2705,10 @@ struct SettingsWorkspaceView: View {
     private var renderingSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
             settingsCard("PERFORMANCE PROFILE", symbol: "speedometer") {
+                settingToggle("Low latency render queue", keyPath: \.lowLatencyRenderingEnabled,
+                              detail: "Limits Metal to one frame in flight. If the GPU falls behind, stale frames are dropped instead of queued.")
+                settingToggle("Live editor preview", keyPath: \.livePreviewEnabled,
+                              detail: "Off by default to keep the output responsive. Enable the separate editor/scene preview when you need it; projector outputs are unaffected.")
                 settingRow("Output frame rate") {
                     Picker("FPS", selection: setting(\.outputFrameRate)) {
                         Text("15 fps").tag(15)
@@ -2674,7 +2750,7 @@ struct SettingsWorkspaceView: View {
                     Text("Per canvas; scale lowers internal render resolution")
                         .font(.system(size: 10)).foregroundStyle(ProMapPalette.secondary).multilineTextAlignment(.trailing)
                 }
-                Text("Preview defaults to 12 fps at half resolution. Output defaults to 75%; lower it if rendering cannot hold its target frame rate.")
+                Text("For lowest load, disable live preview, use the low latency queue, set preview to 6 fps, and lower output scale only if needed. Output frame rate remains independent of preview.")
                     .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)
                 settingRow("Metal GPU") {
                     Text(RenderDiagnostics.shared.activeGPU).font(.system(size: 10, weight: .medium)).lineLimit(1)
@@ -2853,7 +2929,10 @@ struct SettingsWorkspaceView: View {
                     }
                     .buttonStyle(InspectorActionStyle())
                 }
-                Text("Requests macOS Local Network access if needed, then reconnects active NDI inputs. If permission was previously denied, enable ProMap in Privacy & Security.")
+                Text("Local Network · \(model.ndi.localNetworkPermissionStatus.title)")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(model.ndi.localNetworkPermissionStatus.isDenied ? ProMapPalette.amber : ProMapPalette.secondary)
+                Text(model.ndi.localNetworkPermissionStatus.detail)
                     .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if model.ndi.status.localizedCaseInsensitiveContains("waiting for video") {
@@ -2932,9 +3011,9 @@ struct SettingsWorkspaceView: View {
 
     private var externalSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            settingsCard("COMPANION / FREESHOW HTTP API", symbol: "network") {
+            settingsCard("HTTP CONTROL SERVER", symbol: "network") {
                 settingToggle("Enable HTTP control", keyPath: \.httpEnabled,
-                              detail: "FreeShow sends JSON to one shared POST URL; Companion can use direct GET triggers. Both can switch sources, toggle masks, freeze and blackout.")
+                              detail: "One listener serves per-item triggers and authenticated control routes for FreeShow, Companion, or your own controller.")
                 settingRow("Listen on port") {
                     TextField("8765", value: Binding(get: { Int(model.project.document.settings.httpPort) },
                         set: { value in model.project.updateSettings { $0.httpPort = UInt16(clamping: value) } }), format: .number)
@@ -2971,6 +3050,47 @@ struct SettingsWorkspaceView: View {
                         .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
+            settingsCard("QUICK SETUP · API CONTROL", symbol: "bolt.horizontal") {
+                apiInstruction(1, title: "Enable and start the server",
+                               detail: "Turn on HTTP control above and wait for the status to say Listening.")
+                apiInstruction(2, title: "Use the right address",
+                               detail: "127.0.0.1 is for this Mac. For another computer, select this Mac's LAN address (or All interfaces) and allow the port through macOS Firewall.")
+                HStack(spacing: 8) {
+                    Text(model.http.universalURL()).font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(ProMapPalette.accent).textSelection(.enabled).lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("Copy URL") { copy(model.http.universalURL()) }.buttonStyle(InspectorActionStyle())
+                }
+                apiInstruction(3, title: "Choose what to trigger",
+                               detail: "Right-click a source, scene, cue, surface, or mask and copy its trigger token, shared POST URL, or ready-to-use JSON body.")
+                apiExample("POST \(model.http.universalURL())")
+                apiExample("Content-Type: application/json")
+                apiExample("{\"triggerToken\":\"<copied-item-token>\",\"fadeMs\":500}")
+                Text("For this shared trigger route, use the item's trigger token; the API authentication token above is only needed for management GET routes. Omit fadeMs for an immediate trigger.")
+                    .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)
+                apiExample("curl -X POST '\(model.http.universalURL())' -H 'Content-Type: application/json' -d '{\"triggerToken\":\"<item-token>\"}'")
+            }
+            settingsCard("FREESHOW · FUNCTIONS / ACTIONS", symbol: "point.3.connected.trianglepath.dotted") {
+                Text("Set up one HTTP emitter in FreeShow, then make one template and one action for each ProMap control you want to trigger (for example, a Cross scene, Ceiling scene, or blackout control). Each action can be clicked directly or attached to a slide/shortcut.")
+                    .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)
+                apiInstruction(1, title: "Copy a ProMap action",
+                               detail: "In ProMap, right-click the target element and choose Copy FreeShow API URL and Copy FreeShow JSON body. Each element has its own trigger token.")
+                apiInstruction(2, title: "Create the HTTP emitter",
+                               detail: "In FreeShow's Functions drawer, open Manage emitters (bottom right) and add an HTTP emitter. Set its receiver signal location to the copied ProMap URL and method to POST. FreeShow sends emitter data as application/json.")
+                apiInstruction(3, title: "Make a template per action",
+                               detail: "In the emitter template, add a field named triggerToken and set its value to the copied item token. FreeShow turns the named fields into the JSON body automatically. Optionally add fadeMs with a value such as 500. Repeat with one template for every scene, source, mask, cue, or surface action.")
+                apiInstruction(4, title: "Add a Function action",
+                               detail: "In FreeShow's Functions tab, add an Emit data action, select the ProMap HTTP emitter and matching template, then name the action (for example, Take Cross Scene). Test it by clicking the action.")
+                apiInstruction(5, title: "Trigger it during a show",
+                               detail: "Use the Function action directly, assign it a shortcut/custom scenario, or right-click a slide and attach the action so it runs with that slide.")
+                Text("Optional fadeMs is milliseconds (0–60000). For a remote FreeShow computer, use ProMap's LAN URL—not 127.0.0.1—and keep the chosen bind address, port, and firewall rule consistent.")
+                    .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Link("FreeShow Actions guide", destination: URL(string: "https://freeshow.app/docs/actions")!)
+                    Link("FreeShow API reference", destination: URL(string: "https://freeshow.app/api")!)
+                }
+                .font(.system(size: 9, weight: .medium))
+            }
             settingsCard("QUICK API ROUTES", symbol: "curlybraces") {
                 apiExample("POST \(model.http.universalURL())")
                 apiExample("JSON {\"triggerToken\":\"…\",\"fadeMs\":800}")
@@ -2979,6 +3099,8 @@ struct SettingsWorkspaceView: View {
                 apiExample("GET /api/clear?token=…")
                 apiExample("GET /api/freeze?state=toggle&token=…")
                 apiExample("GET /api/next-cue?token=…")
+                apiExample("GET /api/scene/<scene-id>/take?token=…")
+                apiExample("GET /api/mask/<mask-id>/toggle?token=…")
                 Text("Right-click any source, scene, cue, surface or mask to copy its trigger token, the shared FreeShow URL and JSON body, or a direct Companion GET URL.")
                     .font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -3018,6 +3140,21 @@ struct SettingsWorkspaceView: View {
             Text(title).font(.system(size: 10, weight: .medium))
             Text(detail).font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func apiInstruction(_ number: Int, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 9) {
+            Text("\(number)")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundStyle(ProMapPalette.accent)
+                .frame(width: 18, height: 18)
+                .background(ProMapPalette.accent.opacity(0.12), in: Circle())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 10, weight: .semibold))
+                Text(detail).font(.system(size: 9)).foregroundStyle(ProMapPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

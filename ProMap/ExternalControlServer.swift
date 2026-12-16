@@ -233,8 +233,15 @@ final class ExternalControlServer: ObservableObject {
             }
             var fadeDuration: Double?
             if let fadeValue = payload["fadeMs"] {
-                guard let milliseconds = (fadeValue as? NSNumber)?.doubleValue,
-                      milliseconds.isFinite, (0...60_000).contains(milliseconds) else {
+                let milliseconds: Double?
+                if let number = fadeValue as? NSNumber {
+                    milliseconds = number.doubleValue
+                } else if let string = fadeValue as? String {
+                    milliseconds = Double(string)
+                } else {
+                    milliseconds = nil
+                }
+                guard let milliseconds, milliseconds.isFinite, (0...60_000).contains(milliseconds) else {
                     return Self.json(status: 400, ["ok": false, "error": "fadeMs must be between 0 and 60000"])
                 }
                 fadeDuration = milliseconds / 1_000

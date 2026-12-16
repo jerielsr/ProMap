@@ -129,6 +129,9 @@ struct MappingMask: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
     var name: String
     var role: MaskRole
+    // Used by project-level output exclusions. Surface masks remain attached to
+    // their owning surface and leave this nil.
+    var outputID: UUID? = nil
     var operation: MaskOperation = .include
     var points: [MappingPoint]
     var feather: Double = 0
@@ -148,7 +151,7 @@ struct MappingMask: Codable, Identifiable, Equatable {
 
 extension MappingMask {
     private enum CodingKeys: String, CodingKey {
-        case id, name, role, operation, points, feather, expansion, strength, isInverted, isEnabled, triggerToken
+        case id, name, role, outputID, operation, points, feather, expansion, strength, isInverted, isEnabled, triggerToken
     }
 
     init(from decoder: Decoder) throws {
@@ -156,6 +159,7 @@ extension MappingMask {
         id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         name = try values.decode(String.self, forKey: .name)
         role = try values.decode(MaskRole.self, forKey: .role)
+        outputID = try values.decodeIfPresent(UUID.self, forKey: .outputID)
         operation = try values.decodeIfPresent(MaskOperation.self, forKey: .operation) ?? .include
         points = try values.decode([MappingPoint].self, forKey: .points)
         feather = try values.decodeIfPresent(Double.self, forKey: .feather) ?? 0
@@ -464,6 +468,8 @@ struct ProMapSettings: Codable, Equatable {
     var previewFrameRate: Int = 12
     var outputRenderScale: Double = 0.75
     var previewRenderScale: Double = 0.5
+    var livePreviewEnabled: Bool = false
+    var lowLatencyRenderingEnabled: Bool = true
     var defaultTransitionDuration: Double = 0.5
     var blackoutFadeDuration: Double = 0.5
     var calibrationOutlineBrightness: Double = 0.85
@@ -487,6 +493,7 @@ struct ProMapSettings: Codable, Equatable {
 extension ProMapSettings {
     private enum CodingKeys: String, CodingKey {
         case outputFrameRate, previewFrameRate, outputRenderScale, previewRenderScale
+        case livePreviewEnabled, lowLatencyRenderingEnabled
         case defaultTransitionDuration, blackoutFadeDuration, calibrationOutlineBrightness, calibrationOutlineThickness
         case blackoutOnLaunch, autoReconnectDisplays, operatorMode
         case mappingLocked, autosaveSeconds, ndiEnabled, ndiBandwidth, ndiExtraIPs
@@ -499,6 +506,8 @@ extension ProMapSettings {
         previewFrameRate = try values.decodeIfPresent(Int.self, forKey: .previewFrameRate) ?? 12
         outputRenderScale = try values.decodeIfPresent(Double.self, forKey: .outputRenderScale) ?? 0.75
         previewRenderScale = try values.decodeIfPresent(Double.self, forKey: .previewRenderScale) ?? 0.5
+        livePreviewEnabled = try values.decodeIfPresent(Bool.self, forKey: .livePreviewEnabled) ?? false
+        lowLatencyRenderingEnabled = try values.decodeIfPresent(Bool.self, forKey: .lowLatencyRenderingEnabled) ?? true
         defaultTransitionDuration = try values.decodeIfPresent(Double.self, forKey: .defaultTransitionDuration) ?? 0.5
         blackoutFadeDuration = try values.decodeIfPresent(Double.self, forKey: .blackoutFadeDuration) ?? 0.5
         calibrationOutlineBrightness = try values.decodeIfPresent(Double.self, forKey: .calibrationOutlineBrightness) ?? 0.85
@@ -551,12 +560,14 @@ struct ProjectDocument: Codable, Equatable {
             value.sanitize()
             return value
         }
-        globalExclusions = Self.sanitizedGlobalExclusions(globalExclusions)
+        globalExclusions = Self.sanitizedGlobalExclusions(globalExclusions, outputIDs: outputs.map(\.id))
         media = Array(media.prefix(256))
         scenes = Array(scenes.prefix(128)).map { scene in
             var value = scene
             value.duration = min(max(value.duration.isFinite ? value.duration : 0.5, 0), 10)
-            value.globalExclusions = value.globalExclusions.map(Self.sanitizedGlobalExclusions)
+            value.globalExclusions = value.globalExclusions.map {
+                Self.sanitizedGlobalExclusions($0, outputIDs: outputs.map(\.id))
+            }
             return value
         }
         cues = Array(cues.prefix(256)).map { cue in
@@ -581,15 +592,40 @@ struct ProjectDocument: Codable, Equatable {
         settings.httpPort = max(settings.httpPort, 1024)
     }
 
-    private static func sanitizedGlobalExclusions(_ masks: [MappingMask]) -> [MappingMask] {
-        Array(masks.prefix(16)).map { mask in
-            var value = mask
-            value.points = Array(value.points.prefix(16)).map { $0.clamped() }
-            value.feather = min(max(value.feather.isFinite ? value.feather : 0, 0), 0.1)
-            value.expansion = min(max(value.expansion.isFinite ? value.expansion : 0, -0.05), 0.05)
-            value.strength = min(max(value.strength.isFinite ? value.strength : 1, 0), 1)
-            value.role = .output
-            return value
+    private static func sanitizedGlobalExclusions(_ masks: [MappingMask], outputIDs: [UUID]) -> [MappingMask] {
+        let validOutputIDs = outputIDs.isEmpty ? [ProjectionOutput.mainID] : outputIDs
+        var counts: [UUID: Int] = [:]
+        var result: [MappingMask] = []
+
+        for mask in masks {
+            // Old projects stored one shared exclusion list. Duplicate those
+            // polygons per output on load so the original appearance is kept,
+            // while each canvas can now be edited independently.
+            let targets: [UUID]
+            if let outputID = mask.outputID, validOutputIDs.contains(outputID) {
+                targets = [outputID]
+            } else if mask.outputID == nil {
+                targets = validOutputIDs
+            } else {
+                targets = [validOutputIDs[0]]
+            }
+
+            for (targetIndex, outputID) in targets.enumerated() where (counts[outputID] ?? 0) < 16 {
+                var value = mask
+                if targetIndex > 0 {
+                    value.id = UUID()
+                    value.triggerToken = UUID().uuidString.lowercased()
+                }
+                value.outputID = outputID
+                value.points = Array(value.points.prefix(16)).map { $0.clamped() }
+                value.feather = min(max(value.feather.isFinite ? value.feather : 0, 0), 0.1)
+                value.expansion = min(max(value.expansion.isFinite ? value.expansion : 0, -0.05), 0.05)
+                value.strength = min(max(value.strength.isFinite ? value.strength : 1, 0), 1)
+                value.role = .output
+                counts[outputID, default: 0] += 1
+                result.append(value)
+            }
         }
+        return result
     }
 }

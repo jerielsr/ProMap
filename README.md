@@ -30,17 +30,21 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 5. Use **Calibrate** for white fill, RGB bars, checkerboard, grid, outlines and black-level patterns. Output starts black; use **Restore** when it is safe to show content.
 6. Capture scenes from **Scenes & Cues**. Scene recall restores source assignments and visibility, not physical mapping geometry.
 
+## Source order
+
+Drag a source row by its grip in **Sources** to change the library order. Clear the search field before reordering. This changes the source list only; use surfaces and scenes to control what is on the output.
+
 ## Masks
 
-Surface input masks use source coordinates before keystone warping. Surface output masks and global exclusions use projector coordinates after warping. Select a mask to highlight its outline and large, high-contrast point handles. Drag handles, click any mask edge to insert a vertex, or use the `+` button beside a point to insert before that specific edge; the point list also supports exact X/Y entry and removing extra vertices. **Reset** returns the polygon to its default rectangle. The Mapping toolbar has Undo/Redo for project edits, with continuous drags grouped into a single undo step. Masks support include, subtract and intersect operations, inversion, feathering, expansion and contraction. Image alpha/luminance masks can be attached to a surface. The area outside mapped surfaces remains black.
+Surface input masks use source coordinates before keystone warping. Surface output masks and output exclusions use projector coordinates after warping. Output exclusions belong to the selected output/canvas, so each physical or virtual projector canvas can have different polygons. Older projects with shared exclusions are migrated by copying each old zone to every existing output. Select a mask to highlight its outline and large, high-contrast point handles. Drag handles, click any mask edge to insert a vertex, or use the `+` button beside a point to insert before that specific edge; the point list also supports exact X/Y entry and removing extra vertices. **Reset** returns the polygon to its default rectangle. The Mapping toolbar has Undo/Redo for project edits, with continuous drags grouped into a single undo step. Masks support include, subtract and intersect operations, inversion, feathering, expansion and contraction. Image alpha/luminance masks can be attached to a surface. The area outside mapped surfaces remains black.
 
 ## Outputs
 
-Each virtual output has an editable name and resolution, an optional physical display assignment, a canvas background (black by default), brightness, opacity and per-output contrast, saturation, gamma and temperature controls. Canvas background is applied only inside a mapped surface; pixels outside all surfaces stay black. Displays are identified by macOS display UUID, with resolution and refresh rate shown in Settings.
+Each virtual output has an editable name and resolution, an optional physical display assignment, a canvas background (black by default), brightness, opacity and per-output contrast, saturation, gamma and temperature controls. Surfaces and exclusion zones are output-specific. Canvas background is applied only inside a mapped surface; pixels outside all surfaces stay black. Displays are identified by macOS display UUID, with resolution and refresh rate shown in Settings.
 
 ## Calibration
 
-The calibration menu provides white fill, RGB bars, checkerboard, numbered grid, surface outlines, black-level steps and projector identification colours. During calibration, fullscreen outputs show surface names/IDs, corner markers, global exclusion outlines and the projector/output identifier. Outline brightness and thickness are adjustable in Rendering settings; use **Flash surface to identify** in the surface inspector to blink one surface without changing its mapping.
+The calibration menu provides white fill, RGB bars, checkerboard, numbered grid, surface outlines, black-level steps and projector identification colours. During calibration, fullscreen outputs show surface names/IDs, corner markers, output-specific exclusion outlines and the projector/output identifier. Outline brightness and thickness are adjustable in Rendering settings; use **Flash surface to identify** in the surface inspector to blink one surface without changing its mapping.
 
 ## Optional NDI
 
@@ -50,7 +54,7 @@ The NDI SDK/runtime is a separate vendor download. ProMap does not silently inst
 
 ## Performance controls
 
-In **Settings → Rendering**, choose output frame rate (15/24/30/60 fps), output render scale (50/75/100%), preview frame rate (6–30 fps), and preview render scale (25/50/75/100%). The defaults are 30 fps, 75% output resolution, 12 fps, and 50% preview resolution. Lower internal render scales are stretched to the selected display size; they trade sharpness for GPU headroom. Each mapped surface is scissor-bounded to its corner extents to avoid shading the unused projector canvas.
+In **Settings → Rendering**, choose output frame rate (15/24/30/60 fps), output render scale (50/75/100%), preview frame rate (6–30 fps), and preview render scale (25/50/75/100%). The defaults are 30 fps and 75% output resolution; the editor preview starts disabled so it cannot consume GPU time in an otherwise idle project. Enable it only when useful (default preview settings are 12 fps at 50%). The low-latency render queue is enabled by default and limits each output to one GPU frame in flight, dropping a frame under backpressure instead of presenting an increasingly stale queue. Lower internal render scales are stretched to the selected display size; they trade sharpness for GPU headroom. Each mapped surface is scissor-bounded to its corner extents to avoid shading the unused projector canvas. NDI frames without alpha are uploaded without a per-pixel CPU alpha-fixup; opacity is handled in the Metal shader.
 
 In **Settings → General**, autosave is configurable from 10 minutes to 2 hours in 5-minute increments and defaults to 10 minutes.
 
@@ -60,9 +64,19 @@ Scenes recall source assignment, visibility, surface opacity and the selected tr
 
 ## Companion and FreeShow HTTP control
 
-Enable **Settings → External Control → HTTP control**, choose a port and bind address, then copy the API token. Bind to `127.0.0.1` for local-only access, select a specific active interface IP, or use `0.0.0.0` to listen on all interfaces.
+Enable **Settings → External Control → HTTP control**, choose a port and bind address, then wait for the listener status to show **Listening**. Bind to `127.0.0.1` for a controller on the same Mac, select a specific active interface IP for a remote controller, or use `0.0.0.0` to listen on all interfaces. For another computer, use the LAN URL shown in Settings and allow the port through macOS Firewall.
 
-For FreeShow, copy the shared API URL from any element's context menu, set the HTTP Emitter to `POST`, and send the copied JSON body as `application/json`:
+### FreeShow Functions / Actions
+
+1. In ProMap, right-click the source, scene, cue, surface or mask you want to control. Copy its **FreeShow API URL** and **FreeShow JSON body**. The URL is shared; the JSON has a unique trigger token for that element.
+2. In FreeShow's **Functions** drawer, open **Manage emitters** (bottom right) and create an HTTP emitter. Set its receiver signal location to the copied URL and method `POST`. FreeShow sends emitter data as `application/json`.
+3. Add a template to that emitter for each ProMap action. Add a field named `triggerToken` with the copied item token as its value, then give the template a recognizable name, such as “Take Cross Scene” or “Take Ceiling Scene.” FreeShow generates the JSON object from these named fields. Optionally add a `fadeMs` field with the value `500` for a 500 ms scene transition or mask fade.
+4. In FreeShow's **Functions** tab, create an **Emit data** action. Select the ProMap HTTP emitter and the template for that action. Create one action per element/command; clicking an action is a quick way to test it.
+5. Trigger the Function directly, assign it to a shortcut or custom scenario, or attach it to a slide (right-click the slide and add the action) so it runs as part of that slide.
+
+FreeShow documents these emitter/action workflows in its [Actions guide](https://freeshow.app/docs/actions), [Functions guide](https://freeshow.app/docs/functions), and [API reference](https://freeshow.app/api). The HTTP emitter sets the JSON content type when it emits data.
+
+The shared POST endpoint takes the copied body as JSON:
 
 ```http
 POST /api/v1/
@@ -71,7 +85,7 @@ Content-Type: application/json
 {"triggerToken":"<item-token>"}
 ```
 
-The optional `fadeMs` value fades masks and overrides scene/cue transition duration. The same endpoint is used for every item; its item-specific trigger token selects the action, matching WebGlow's shared-trigger pattern. For Companion, use the copied direct GET URL: `GET /trigger/<item-token>`.
+The optional `fadeMs` value is milliseconds (0–60000); it fades masks and overrides scene/cue transition duration. No API token is needed for this shared item-trigger route. The API token shown in Settings is used for management GET routes; item trigger tokens are separate credentials. For Companion, use the copied direct GET URL: `GET /trigger/<item-token>`.
 
 Other authenticated GET routes:
 

@@ -10,11 +10,13 @@ final class ProjectionWindowManager: ObservableObject {
     private let project: ProjectStore
     private let deck: MediaDeck
     private let ndi: NDIController
-    private var windows: [UUID: NSWindow] = [:]
+    private var windows: [UUID: ProjectionOutputWindow] = [:]
     private var displayIDBeforeDisconnect: [UUID: String] = [:]
     private var displayObserver: NSObjectProtocol?
     private var displayChangeWork: DispatchWorkItem?
     private var documentCancellable: AnyCancellable?
+    private var localOutputRightClickMonitor: Any?
+    private var globalOutputRightClickMonitor: Any?
 
     init(project: ProjectStore, deck: MediaDeck, ndi: NDIController) {
         self.project = project
@@ -41,6 +43,8 @@ final class ProjectionWindowManager: ObservableObject {
     deinit {
         if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
         displayChangeWork?.cancel()
+        if let localOutputRightClickMonitor { NSEvent.removeMonitor(localOutputRightClickMonitor) }
+        if let globalOutputRightClickMonitor { NSEvent.removeMonitor(globalOutputRightClickMonitor) }
     }
 
     func openAssignedOutputs() {
@@ -62,7 +66,7 @@ final class ProjectionWindowManager: ObservableObject {
                 continue
             }
             _ = screen
-            let window: NSWindow
+            let window: ProjectionOutputWindow
             if let existing = windows[output.id] {
                 window = existing
                 if window.contentView == nil {
@@ -71,7 +75,8 @@ final class ProjectionWindowManager: ObservableObject {
                 }
             } else {
                 let root = OutputWindowRoot(project: project, deck: deck, ndi: ndi, outputID: output.id)
-                window = NSWindow(contentRect: nativeScreen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                window = ProjectionOutputWindow(contentRect: nativeScreen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                window.closeOutputAction = { [weak self] in self?.closeOutput(output.id) }
                 window.animationBehavior = .none
                 window.contentView = NSHostingView(rootView: root)
                 window.backgroundColor = NSColor.black
@@ -87,6 +92,7 @@ final class ProjectionWindowManager: ObservableObject {
             window.setFrame(nativeScreen.frame, display: false)
             window.orderFrontRegardless()
             openOutputIDs.insert(output.id)
+            startOutputRightClickMonitoringIfNeeded()
             opened += 1
         }
         if opened > 0 { status = "\(openOutputIDs.count) projector window\(openOutputIDs.count == 1 ? "" : "s") active" }
@@ -102,11 +108,44 @@ final class ProjectionWindowManager: ObservableObject {
             window.close()
         }
         openOutputIDs.remove(id)
+        if openOutputIDs.isEmpty { stopOutputRightClickMonitoring() }
         status = openOutputIDs.isEmpty ? "No projector windows open" : "\(openOutputIDs.count) projector window(s) active"
     }
 
     func closeAll() {
         for id in Array(windows.keys) { closeOutput(id) }
+    }
+
+    private func startOutputRightClickMonitoringIfNeeded() {
+        // Output windows remain click-through. Local monitoring handles clicks inside ProMap;
+        // the global monitor also catches a right-click when another app is underneath an output.
+        if localOutputRightClickMonitor == nil {
+            localOutputRightClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] event in
+                guard let self, self.showOutputContextMenu(at: NSEvent.mouseLocation) else { return event }
+                return nil
+            }
+        }
+        if globalOutputRightClickMonitor == nil {
+            globalOutputRightClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .rightMouseDown) { [weak self] _ in
+                let location = NSEvent.mouseLocation
+                Task { @MainActor [weak self] in
+                    _ = self?.showOutputContextMenu(at: location)
+                }
+            }
+        }
+    }
+
+    private func stopOutputRightClickMonitoring() {
+        if let localOutputRightClickMonitor { NSEvent.removeMonitor(localOutputRightClickMonitor) }
+        if let globalOutputRightClickMonitor { NSEvent.removeMonitor(globalOutputRightClickMonitor) }
+        localOutputRightClickMonitor = nil
+        globalOutputRightClickMonitor = nil
+    }
+
+    private func showOutputContextMenu(at location: NSPoint) -> Bool {
+        guard let window = windows.values.first(where: { $0.isVisible && $0.frame.contains(location) }) else { return false }
+        window.showCloseMenu(at: location)
+        return true
     }
 
     private func scheduleDisplayConfigurationChanged() {
@@ -129,6 +168,7 @@ final class ProjectionWindowManager: ObservableObject {
             openOutputIDs.remove(outputID)
             status = "Projector disconnected — output configuration retained"
         }
+        if openOutputIDs.isEmpty { stopOutputRightClickMonitoring() }
         for (outputID, window) in windows {
             guard let displayID = assigned[outputID] ?? nil, connected.contains(displayID),
                   let screen = screen(withID: displayID) else { continue }
@@ -153,6 +193,30 @@ final class ProjectionWindowManager: ObservableObject {
             let identifier = uuid.map { CFUUIDCreateString(nil, $0)! as String } ?? number.stringValue
             return identifier == displayID
         }
+    }
+}
+
+private final class ProjectionOutputWindow: NSWindow {
+    var closeOutputAction: (() -> Void)?
+
+    func showCloseMenu(at screenLocation: NSPoint) {
+        let menu = NSMenu()
+        let closeItem = NSMenuItem(title: "Close Output", action: #selector(closeOutputFromMenu(_:)), keyEquivalent: "")
+        closeItem.target = self
+        menu.addItem(closeItem)
+
+        // Projector windows sit above normal windows. Lower this one while the
+        // menu is open so the Close Output action can appear above the output.
+        let previousLevel = level
+        level = .floating
+        defer {
+            if isVisible { level = previousLevel }
+        }
+        menu.popUp(positioning: nil, at: screenLocation, in: nil)
+    }
+
+    @objc private func closeOutputFromMenu(_ sender: NSMenuItem) {
+        closeOutputAction?()
     }
 }
 
@@ -230,7 +294,7 @@ private struct OutputCalibrationOverlay: View {
                     .foregroundColor(.white.opacity(brightness)), at: center)
             }
 
-            for mask in project.document.globalExclusions where mask.isEnabled {
+            for mask in project.globalExclusions(for: outputID) where mask.isEnabled {
                 let points = mask.points.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
                 guard points.count >= 3 else { continue }
                 var path = Path()
